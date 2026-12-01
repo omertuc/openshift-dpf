@@ -34,6 +34,7 @@ spec:
     enableDynamicBFCFGTemplates: true
     hostAgentDNSPolicy: Default
     dmsTimeout: 900
+    dpuAgentBootstrapCredential: ServiceAccountToken
     <PROVISIONING_CONTROLLER_MODE_FIELDS>
   <NODE_SRIOV_DEVICE_PLUGIN_CONTROLLER>
   staticClusterManager:
