@@ -27,13 +27,12 @@ pub struct IgnitionSourceArgs {
     /// The DPU's host node, for the host PF MAC OVN-K expects (with a wire).
     #[arg(long)]
     host_node: Option<String>,
-    /// SSH public key added for core. Default: ~/.ssh/id_ed25519.pub.
+    /// Optional SSH public key to add for debugging as core.
     #[arg(long, env = "SSH_PUBKEY")]
     ssh_pubkey: Option<PathBuf>,
 }
 
-/// Turns the bf.cfg into the DPU machine's ignition with our SSH key for core, writes it to `out`
-/// and validates it.
+/// Turns the bf.cfg into the DPU machine's ignition, writes it to `out` and validates it.
 fn build_dpu_ignition(
     machine: &DpuMachineArgs,
     source: &IgnitionSourceArgs,
@@ -42,10 +41,7 @@ fn build_dpu_ignition(
     let path = &source.bfcfg;
     let bfcfg = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut target = dpu_ignition(&bfcfg, machine, source.host_node.as_deref())?;
-    authorize_ssh_key(
-        &mut target.ignition,
-        &read_ssh_pubkey(source.ssh_pubkey.as_deref())?,
-    )?;
+    add_debug_ssh_key(&mut target.ignition, source.ssh_pubkey.as_deref())?;
     write_ignition(out, &target.ignition)?;
     let ignition_bytes =
         fs::read(out).with_context(|| format!("reading back {}", out.display()))?;
@@ -59,14 +55,13 @@ fn build_dpu_ignition(
     Ok(())
 }
 
-fn read_ssh_pubkey(explicit_path: Option<&Path>) -> Result<String> {
-    let path = match explicit_path {
-        Some(path) => path.to_owned(),
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-            .join(".ssh/id_ed25519.pub"),
-    };
-    let key = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(key.trim().to_owned())
+fn add_debug_ssh_key(ignition: &mut serde_json::Value, path: Option<&Path>) -> Result<()> {
+    if let Some(path) = path {
+        let key = fs::read_to_string(path)
+            .with_context(|| format!("reading SSH public key {}", path.display()))?;
+        authorize_ssh_key(ignition, key.trim())?;
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -450,6 +445,29 @@ mod tests {
     struct CreateVmCli {
         #[command(flatten)]
         create_args: CreateVmArgs,
+    }
+
+    #[test]
+    fn debug_ssh_key_is_optional_but_an_explicit_path_must_be_readable() -> Result<()> {
+        let original = serde_json::json!({"passwd": {"users": [{
+            "name": "core", "sshAuthorizedKeys": ["existing key"]
+        }]}});
+        let mut ignition = original.clone();
+        add_debug_ssh_key(&mut ignition, None)?;
+        assert_eq!(ignition, original);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("debug.pub");
+        assert!(add_debug_ssh_key(&mut ignition, Some(&path)).is_err());
+        fs::write(&path, "ssh-ed25519 test debug\n")?;
+        add_debug_ssh_key(&mut ignition, Some(&path))?;
+        assert_eq!(
+            ignition,
+            serde_json::json!({"passwd": {"users": [{
+                "name": "core", "sshAuthorizedKeys": ["existing key", "ssh-ed25519 test debug"]
+            }]}})
+        );
+        Ok(())
     }
 
     #[test]
