@@ -112,7 +112,7 @@ _do_generate_env() {
         if [ "$(basename "${required_file}")" = "env.required" ] &&
            [ "${DPF_DEPLOYMENT_MODE:-}" = "zero-trust" ]; then
             source "$(dirname "${BASH_SOURCE[0]}")/validate-env.sh"
-            validate_zero_trust_mode
+            validate_zero_trust_install
         fi
         envsubst < "$template_file" > "$output_file"
         chmod 600 "$output_file"

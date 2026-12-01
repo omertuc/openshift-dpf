@@ -71,20 +71,31 @@ all-zt: validate-environment
 	@mkdir -p logs
 	@bash -o pipefail -c '$(MAKE) _all-zt DPF_DEPLOYMENT_MODE=zero-trust 2>&1 | tee "logs/make_all_zt_$(shell date +%Y%m%d_%H%M%S).log"'
 
-# Zero Trust installation through DPU services and authorization.
-# Host worker/BMO provisioning, OVN injection, Kata, and trusted verification
-# are deliberately excluded. With VERIFY_DEPLOYMENT=true it ends by waiting for
-# every listed DPU to be Ready and the hosted cluster operators to be stable.
-ZT_ALL_STEPS := validate-zt-mode verify-files check-cluster create-vms prepare-manifests cluster-install update-etc-hosts kubeconfig _poweron-workers reset-dpu-privilege-controls deploy-dpf prepare-dpu-files deploy-dpu-services
+# Without workers, install only the management cluster. Rerun with a DPU
+# inventory to install DPF, the hosted cluster and DPU services.
+ZT_ALL_STEPS := validate-zt-install verify-files check-cluster create-vms prepare-manifests cluster-install update-etc-hosts kubeconfig
+ifeq ($(or $(strip $(WORKER_COUNT)),0),0)
+ZT_MANAGEMENT_ONLY := true
+else
+ZT_ALL_STEPS += _poweron-workers reset-dpu-privilege-controls deploy-dpf prepare-dpu-files deploy-dpu-services
+endif
 
 .NOTPARALLEL: _all-zt
 .PHONY: _all-zt
 _all-zt: $(ZT_ALL_STEPS)
+ifeq ($(ZT_MANAGEMENT_ONLY),true)
+	@echo "Management cluster ready. No DPU hosts configured; skipping DPF, hosted cluster and DPU services."
+else
 	@echo ""
 	@echo "================================================================================"
 	@echo "Zero Trust DPF, hosted-cluster, and DPU service configuration complete"
 	@echo "================================================================================"
 	@$(VERIFY_SCRIPT) verify-zt-deployment
+endif
+
+.PHONY: validate-zt-install
+validate-zt-install:
+	@$(ENV_VALIDATION_SCRIPT) validate-zt-install
 
 .PHONY: validate-zt-mode
 validate-zt-mode:
@@ -720,7 +731,7 @@ help:
 	@echo "Cluster Management:"
 	@echo "  all               - Complete setup: verify, create cluster, VMs, install, and wait for completion (enable-kata last if KATA_ENABLED=true)"
 	@echo "  create-base-cluster - Create and install a base OpenShift cluster through worker provisioning"
-	@echo "  all-zt            - Zero Trust setup through DPU services and hosted-cluster authorization"
+	@echo "  all-zt            - Zero Trust setup (management cluster only when WORKER_COUNT=0)"
 	@echo "  create-cluster    - Create a new cluster"
 	@echo "  create-day2-cluster - Create a day2 cluster for worker nodes with DPUs"
 	@echo "  get-day2-iso      - Get ISO URL for worker nodes with DPUs (uses day2 cluster)"

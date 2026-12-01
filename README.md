@@ -34,6 +34,18 @@ This handles the complete deployment lifecycle:
 - **Red Hat Offline Token**: Generate at [cloud.redhat.com/openshift/token](https://cloud.redhat.com/openshift/token)
 - **NVIDIA NGC API Key**: Create at [NGC Portal](https://ngc.nvidia.com/) → Account → Setup
 
+### Zero Trust without DPU hosts
+
+With `DPF_DEPLOYMENT_MODE=zero-trust` and `WORKER_COUNT=0`, `make all-zt`
+installs only the OpenShift management cluster. Leave the DPU BMC password,
+scan range, and per-host BMC inventory unset. This run does not install DPF
+or create the hosted cluster, and it does not verify DPU readiness.
+
+To continue later, configure `WORKER_COUNT` and the Zero Trust DPU settings
+below, regenerate `.env`, and rerun `make all-zt` with the same cluster
+identity. It reuses the installed management cluster. `make scale-out-zt-dpus`
+is for adding capacity after the initial DPF and hosted-cluster setup.
+
 ### Zero Trust DPU BMC Prerequisites
 
 DPF enables RShim on the DPU BMC during provisioning. If you need it for

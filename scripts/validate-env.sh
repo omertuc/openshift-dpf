@@ -96,6 +96,7 @@ validate_deployment_profile() {
 }
 
 validate_zero_trust_dpu_inventory() {
+    local allow_empty="${1:-false}"
     local invalid=0
     local variable host ip ip_value start_value end_value dpu_variable
     local -a hosts=()
@@ -111,6 +112,16 @@ validate_zero_trust_dpu_inventory() {
         invalid=1
     done < <(compgen -A variable | grep -E '^DPU[1-9][0-9]*_(SERIAL|BMC_IP)$' | sort -V || true)
 
+    mapfile -t hosts < <(list_zero_trust_dpu_hosts)
+    if [ "${allow_empty}" = "true" ] && [ "${WORKER_COUNT:-0}" = "0" ]; then
+        if [ "${#hosts[@]}" -ne 0 ]; then
+            echo "ERROR: WORKER_<N>_DPU_BMC_IPS is configured but WORKER_COUNT=0" >&2
+            return 1
+        fi
+        [ "${invalid}" -eq 0 ]
+        return
+    fi
+
     if [ -z "${ZT_DPU_BMC_IP_RANGE_START:-}" ] ||
        [ -z "${ZT_DPU_BMC_IP_RANGE_END:-}" ]; then
         echo "ERROR: Zero Trust installation requires ZT_DPU_BMC_IP_RANGE_START and ZT_DPU_BMC_IP_RANGE_END" >&2
@@ -123,7 +134,6 @@ validate_zero_trust_dpu_inventory() {
         return 1
     fi
 
-    mapfile -t hosts < <(list_zero_trust_dpu_hosts)
     if [ "${#hosts[@]}" -eq 0 ]; then
         echo "ERROR: Zero Trust installation requires WORKER_<N>_DPU_BMC_IPS for at least one host, for example WORKER_1_DPU_BMC_IPS=10.6.136.33" >&2
         return 1
@@ -247,6 +257,16 @@ validate_zero_trust_mode() {
     fi
 
     echo "OK  Zero Trust mode validation passed"
+}
+
+# Only the initial install can stop at the management cluster. Operations that
+# provision or modify DPUs still use the strict validate_zero_trust_mode check.
+validate_zero_trust_install() {
+    if [ "${DPF_DEPLOYMENT_MODE:-}" = "zero-trust" ] && [ "${WORKER_COUNT:-0}" = "0" ]; then
+        validate_zero_trust_dpu_inventory true
+    else
+        validate_zero_trust_mode
+    fi
 }
 
 validate_host_trusted_mode() {
@@ -464,6 +484,9 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
                 validate-zt-mode)
                     validate_zero_trust_mode
                     ;;
+                validate-zt-install)
+                    validate_zero_trust_install
+                    ;;
                 validate-host-trusted-mode)
                     validate_host_trusted_mode
                     ;;
@@ -478,7 +501,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
                     ;;
                 *)
                     echo "ERROR: Unknown command: ${command}" >&2
-                    echo "Available commands: preflight, validate-env-files, validate-env-test-files, validate-mtu, validate-deployment-profile, validate-zt-inventory, validate-zt-mode, validate-host-trusted-mode, validate-worker-power-on-delay, validate-worker-power-on, require-argus-enabled" >&2
+                    echo "Available commands: preflight, validate-env-files, validate-env-test-files, validate-mtu, validate-deployment-profile, validate-zt-inventory, validate-zt-mode, validate-zt-install, validate-host-trusted-mode, validate-worker-power-on-delay, validate-worker-power-on, require-argus-enabled" >&2
                     exit 1
                     ;;
             esac
