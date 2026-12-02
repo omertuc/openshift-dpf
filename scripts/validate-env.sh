@@ -122,16 +122,18 @@ validate_zero_trust_dpu_inventory() {
         return
     fi
 
-    if [ -z "${ZT_DPU_BMC_IP_RANGE_START:-}" ] ||
-       [ -z "${ZT_DPU_BMC_IP_RANGE_END:-}" ]; then
-        echo "ERROR: Zero Trust installation requires ZT_DPU_BMC_IP_RANGE_START and ZT_DPU_BMC_IP_RANGE_END" >&2
-        return 1
-    fi
-    if ! start_value=$(_ipv4_to_integer "${ZT_DPU_BMC_IP_RANGE_START}") ||
-       ! end_value=$(_ipv4_to_integer "${ZT_DPU_BMC_IP_RANGE_END}") ||
-       [ "${start_value}" -gt "${end_value}" ]; then
-        echo "ERROR: Invalid Zero Trust DPU BMC IP range: ${ZT_DPU_BMC_IP_RANGE_START}-${ZT_DPU_BMC_IP_RANGE_END}" >&2
-        return 1
+    if [ "${SIMULATED_DPUS_ONLY:-false}" != "true" ]; then
+        if [ -z "${ZT_DPU_BMC_IP_RANGE_START:-}" ] ||
+           [ -z "${ZT_DPU_BMC_IP_RANGE_END:-}" ]; then
+            echo "ERROR: Physical Zero Trust DPUs require ZT_DPU_BMC_IP_RANGE_START and ZT_DPU_BMC_IP_RANGE_END" >&2
+            return 1
+        fi
+        if ! start_value=$(_ipv4_to_integer "${ZT_DPU_BMC_IP_RANGE_START}") ||
+           ! end_value=$(_ipv4_to_integer "${ZT_DPU_BMC_IP_RANGE_END}") ||
+           [ "${start_value}" -gt "${end_value}" ]; then
+            echo "ERROR: Invalid Zero Trust DPU BMC IP range: ${ZT_DPU_BMC_IP_RANGE_START}-${ZT_DPU_BMC_IP_RANGE_END}" >&2
+            return 1
+        fi
     fi
 
     if [ "${#hosts[@]}" -eq 0 ]; then
@@ -176,7 +178,8 @@ validate_zero_trust_dpu_inventory() {
             if ! ip_value=$(_ipv4_to_integer "${ip}"); then
                 echo "ERROR: WORKER_${host}_DPU_BMC_IPS contains an invalid IPv4 address: ${ip}" >&2
                 invalid=1
-            elif [ "${ip_value}" -lt "${start_value}" ] || [ "${ip_value}" -gt "${end_value}" ]; then
+            elif [ "${SIMULATED_DPUS_ONLY:-false}" != "true" ] &&
+                 { [ "${ip_value}" -lt "${start_value}" ] || [ "${ip_value}" -gt "${end_value}" ]; }; then
                 echo "ERROR: WORKER_${host}_DPU_BMC_IPS address ${ip} is outside ZT_DPU_BMC_IP_RANGE_START-ZT_DPU_BMC_IP_RANGE_END (${ZT_DPU_BMC_IP_RANGE_START}-${ZT_DPU_BMC_IP_RANGE_END})" >&2
                 invalid=1
             elif [ -n "${seen_bmc_ips[${ip_value}]+x}" ]; then

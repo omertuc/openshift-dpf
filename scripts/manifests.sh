@@ -273,6 +273,7 @@ prepare_dpf_operator_config() {
 
 prepare_zero_trust_objects() {
     local inventory_dir="${GENERATED_DIR}/zero-trust-inventory"
+    local host ip
 
     update_file_multi_replace \
         "$MANIFESTS_DIR/dpf-installation/zero-trust/bmc-shared-password.yaml" \
@@ -284,6 +285,22 @@ prepare_zero_trust_objects() {
 
     # DPUNodes list DPUDevice names, which discovery derives from the DPU
     # serials, so dpf.sh renders them after discovery.
+    if [ "${SIMULATED_DPUS_ONLY:-false}" = true ]; then
+        # Leases get independent DHCP addresses; never scan unlisted addresses between them.
+        while IFS= read -r host; do
+            while IFS= read -r ip; do
+                update_file_multi_replace \
+                    "$MANIFESTS_DIR/dpf-installation/zero-trust/dpudiscovery.yaml" \
+                    "${inventory_dir}/dpudiscovery-${ip//./-}.yaml" \
+                    "<ZT_DPU_DISCOVERY_NAME>" "${ZT_DPU_DISCOVERY_NAME}-${ip//./-}" \
+                    "<ZT_DPU_DISCOVERY_SCAN_INTERVAL>" "${ZT_DPU_DISCOVERY_SCAN_INTERVAL:-3m}" \
+                    "<ZT_DPU_BMC_IP_RANGE_START>" "$ip" \
+                    "<ZT_DPU_BMC_IP_RANGE_END>" "$ip" || return 1
+            done < <(list_zero_trust_host_dpu_bmc_ips "$host")
+        done < <(list_zero_trust_dpu_hosts)
+        return
+    fi
+
     update_file_multi_replace \
         "$MANIFESTS_DIR/dpf-installation/zero-trust/dpudiscovery.yaml" \
         "${inventory_dir}/dpudiscovery.yaml" \

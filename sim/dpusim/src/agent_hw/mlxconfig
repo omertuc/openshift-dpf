@@ -1,13 +1,108 @@
 #!/bin/bash
-# dpusim: no NIC firmware to configure; versions come from the real MFT. Queries see a BlueField
-# in DPU mode (DPF's node-problem-detector checks INTERNAL_CPU_MODEL).
-case " $* " in *" --version "*|*" -v "*) exec /usr/bin/mlxconfig "$@";; esac
-case " $* " in
-*" q "*|*" query "*)
-    echo "Configurations:                                          Next Boot"
-    case " $* " in *" INTERNAL_CPU_MODEL "*|*" q "|*" query ")
-        echo "        INTERNAL_CPU_MODEL                          EMBEDDED_CPU(1)";;
+# dpusim models one PF. Writes take effect immediately: simulated firmware needs no reset.
+set -euo pipefail
+
+state_dir=${DPUSIM_MLXCONFIG_STATE_DIR:-/var/lib/dpusim/mlxconfig}
+state=$state_dir/pf0.conf
+
+declare -A defaults=(
+    [INTERNAL_CPU_MODEL]=1 [INTERNAL_CPU_OFFLOAD_ENGINE]=0
+    [LINK_TYPE_P1]=2 [LINK_TYPE_P2]=2
+    [PF_BAR2_ENABLE]=0 [PER_PF_NUM_SF]=0 [PF_TOTAL_SF]=0 [PF_SF_BAR_SIZE]=0
+    [NUM_PF_MSIX_VALID]=0 [PF_NUM_PF_MSIX_VALID]=0 [PF_NUM_PF_MSIX]=0
+    [SRIOV_EN]=0 [NUM_OF_VFS]=0 [LAG_RESOURCE_ALLOCATION]=0
+)
+mapfile -t keys < <(printf '%s\n' "${!defaults[@]}" | LC_ALL=C sort)
+declare -A values
+
+fail() { printf 'dpusim mlxconfig: %s\n' "$*" >&2; exit 1; }
+supported() { [[ $1 =~ ^[A-Z0-9_]+$ && ${defaults[$1]+yes} ]]; }
+
+read_state() {
+    local key value
+    for key in "${keys[@]}"; do values[$key]=${defaults[$key]}; done
+    if [[ -f $state ]]; then
+        while IFS='=' read -r key value; do
+            supported "$key" && [[ $value =~ ^[0-9]+$ ]] || fail "invalid firmware state: $key"
+            values[$key]=$value
+        done < "$state"
+    fi
+}
+
+display() {
+    case "$1=$2" in
+        INTERNAL_CPU_MODEL=1) echo 'EMBEDDED_CPU(1)';;
+        INTERNAL_CPU_MODEL=0) echo 'SEPARATED_HOST(0)';;
+        LINK_TYPE_P[12]=2) echo 'ETH(2)';;
+        LINK_TYPE_P[12]=1) echo 'IB(1)';;
+        *) echo "$2";;
     esac
-    exit 0;;
+}
+
+original=("$@")
+verbose=false
+while (($#)); do
+    case "$1" in
+        -v|--version) exec /usr/bin/mlxconfig "${original[@]}";;
+        -d|--device) (($# >= 2)) || fail "missing device"; shift 2;;
+        -e|--enable_verbosity) verbose=true; shift;;
+        -y|--yes|--with_default|--force) shift;;
+        *) break;;
+    esac
+done
+(($#)) || fail 'expected query, set, or reset'
+op=$1
+shift
+
+case "$op" in
+    q|query)
+        read_state
+        (($#)) || set -- "${keys[@]}"
+        if $verbose; then
+            printf '%-44s %-22s %-22s %s\n' Configurations: Default Current 'Next Boot'
+        else
+            printf '%-44s %s\n' Configurations: 'Next Boot'
+        fi
+        for key in "$@"; do
+            supported "$key" || fail "unsupported parameter: $key"
+            value=$(display "$key" "${values[$key]}")
+            if $verbose; then
+                printf '    %-40s %-22s %-22s %s\n' "$key" "$(display "$key" "${defaults[$key]}")" "$value" "$value"
+            else
+                printf '    %-40s %s\n' "$key" "$value"
+            fi
+        done
+        ;;
+    s|set|reset)
+        mkdir -p -- "$state_dir"
+        exec 9>"$state_dir/lock"
+        flock -x 9
+        if [[ $op == reset ]]; then
+            (($# == 0)) || fail 'reset takes no parameters'
+            rm -f -- "$state"
+            exit 0
+        fi
+        (($#)) || fail 'set requires at least one assignment'
+        read_state
+        for assignment in "$@"; do
+            [[ $assignment == *=* ]] || fail "expected NAME=VALUE: $assignment"
+            key=${assignment%%=*}
+            value=${assignment#*=}
+            supported "$key" || fail "unsupported parameter: $key"
+            case "$key=$value" in
+                INTERNAL_CPU_MODEL=EMBEDDED_CPU) value=1;;
+                INTERNAL_CPU_MODEL=SEPARATED_HOST) value=0;;
+                LINK_TYPE_P[12]=ETH) value=2;;
+                LINK_TYPE_P[12]=IB) value=1;;
+            esac
+            [[ $value =~ ^[0-9]+$ ]] || fail "invalid value: $assignment"
+            values[$key]=$value
+        done
+        tmp=$(mktemp "$state_dir/.pf0.XXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        for key in "${keys[@]}"; do printf '%s=%s\n' "$key" "${values[$key]}"; done > "$tmp"
+        chmod 0644 "$tmp"
+        mv -fT -- "$tmp" "$state"
+        ;;
+    *) fail "unsupported command: $op";;
 esac
-echo "dpusim: mlxconfig $* (simulated, nothing to apply)"

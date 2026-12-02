@@ -20,6 +20,8 @@ use clap::Args;
 const RUNTIME: &str = "/run/dpusim-agent-hw";
 /// The BlueField's PF0, as the agent's SF and VF MAC steps hardcode it.
 const PF0_PCI: &str = "0000:03:00.0";
+const BF3_PCI_DEVICE: &str = "0xa2dc";
+const MELLANOX_PCI_VENDOR: &str = "0x15b3";
 const FLAVOR: &str = "/etc/dpf/dpuflavor.yaml";
 const MST_DEVICE: &str = "mt41692_pciconf0";
 
@@ -87,8 +89,7 @@ pub struct AgentHwArgs {}
 
 pub fn run(_args: &AgentHwArgs) -> Result<()> {
     let runtime = Path::new(RUNTIME);
-    // PF0's PCI function: only its p0 uplink netdev.
-    fs::create_dir_all(runtime.join("pci/net/p0"))?;
+    write_pci_metadata(runtime).context("preparing the BlueField PCI sysfs overlay")?;
     // p0 (the uplink NIC, or the veth dpu-ovs made): a switchdev uplink with no VFs yet.
     let p0 = runtime.join("p0");
     fs::create_dir_all(p0.join("smart_nic"))?;
@@ -113,6 +114,21 @@ pub fn run(_args: &AgentHwArgs) -> Result<()> {
         "dpu-agent sees a BlueField: PF0 {PF0_PCI} with uplink p0, /dev/mst/{MST_DEVICE}, {} kernel parameters",
         wanted.len()
     );
+    Ok(())
+}
+
+/// The agent resolves devlink's p0 through the netdev's uevent, then identifies its PCI device.
+fn write_pci_metadata(runtime: &Path) -> Result<()> {
+    let pci = runtime.join("pci");
+    let p0_device = runtime.join("p0/device");
+    fs::create_dir_all(pci.join("net/p0"))?;
+    fs::create_dir_all(&p0_device)?;
+    fs::write(
+        p0_device.join("uevent"),
+        format!("PCI_SLOT_NAME={PF0_PCI}\n"),
+    )?;
+    fs::write(pci.join("device"), format!("{BF3_PCI_DEVICE}\n"))?;
+    fs::write(pci.join("vendor"), format!("{MELLANOX_PCI_VENDOR}\n"))?;
     Ok(())
 }
 
@@ -142,7 +158,76 @@ fn indent(line: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::kernel_parameters;
+    use super::*;
+
+    #[test]
+    fn mlxconfig_lists_and_persists_firmware_settings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let script = tmp.path().join("mlxconfig");
+        fs::write(&script, MLXCONFIG)?;
+        let run = |args: &[&str]| {
+            std::process::Command::new("bash")
+                .arg(&script)
+                .args(args)
+                .env("DPUSIM_MLXCONFIG_STATE_DIR", tmp.path().join("state"))
+                .output()
+        };
+        let query = |args: &[&str]| -> Result<String> {
+            let out = run(args)?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(String::from_utf8(out.stdout)?)
+        };
+        let defaults = query(&["q"])?;
+        assert!(defaults.contains("EMBEDDED_CPU(1)"));
+        assert!(defaults.contains("PF_NUM_PF_MSIX"));
+        assert!(
+            run(&[
+                "-d",
+                PF0_PCI,
+                "-y",
+                "--with_default",
+                "set",
+                "NUM_OF_VFS=46",
+                "LINK_TYPE_P1=IB"
+            ])?
+            .status
+            .success()
+        );
+        let out = query(&["-e", "query", "NUM_OF_VFS", "LINK_TYPE_P1"])?;
+        assert_eq!(
+            out.lines()
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["NUM_OF_VFS", "0", "46", "46"]
+        );
+        assert!(out.contains("IB(1)"));
+        assert!(!run(&["set", "NUM_OF_VFS=7", "UNKNOWN=1"])?.status.success());
+        assert_eq!(query(&["-e", "query", "NUM_OF_VFS", "LINK_TYPE_P1"])?, out);
+        assert!(run(&["-y", "reset"])?.status.success());
+        assert_eq!(query(&["q"])?, defaults);
+        Ok(())
+    }
+
+    #[test]
+    fn supplies_the_pci_identity_for_devlinks_physical_port() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tmp.path();
+        write_pci_metadata(runtime)?;
+        assert!(runtime.join("pci/net/p0").is_dir());
+        assert_eq!(
+            fs::read_to_string(runtime.join("p0/device/uevent"))?,
+            "PCI_SLOT_NAME=0000:03:00.0\n"
+        );
+        assert_eq!(fs::read_to_string(runtime.join("pci/device"))?, "0xa2dc\n");
+        assert_eq!(fs::read_to_string(runtime.join("pci/vendor"))?, "0x15b3\n");
+        Ok(())
+    }
 
     #[test]
     fn reads_the_flavor_kernel_parameters() {

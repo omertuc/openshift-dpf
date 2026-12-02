@@ -1,5 +1,5 @@
 //! aarch64 VMs on a libvirt hypervisor that boot as a DPU from the bf.cfg DPF installed it with:
-//! stock RHCOS aarch64 disk image + the ignition (see ignition) via fw_cfg, BlueField-3 SMBIOS
+//! the live RHCOS installer followed by boot from the installed disk, with BlueField-3 SMBIOS
 //! identity (HBN's platform check), a management NIC on the hypervisor's LAN bridge, the p0 uplink
 //! to the leaf router (see leaf) and, host-trusted, NICs on the links to its host (its PFs, and
 //! rshim's tmfifo).
@@ -12,7 +12,9 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
 use crate::cmd::{CommandExt, command};
-use crate::ignition::{DpuMachineArgs, authorize_ssh_key, dpu_ignition, write_ignition};
+use crate::ignition::{
+    DpuMachineArgs, authorize_ssh_key, dpu_ignition, live_installer_ignition, write_ignition,
+};
 use crate::mac::{DPU_TMFIFO_MAC, dpu_vm_nic_mac};
 
 const LIBVIRT_IMAGES: &str = "/var/lib/libvirt/images";
@@ -42,7 +44,7 @@ fn build_dpu_ignition(
     let bfcfg = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut target = dpu_ignition(&bfcfg, machine, source.host_node.as_deref())?;
     add_debug_ssh_key(&mut target.ignition, source.ssh_pubkey.as_deref())?;
-    write_ignition(out, &target.ignition)?;
+    write_ignition(out, &live_installer_ignition(&bfcfg, &target.ignition)?)?;
     let ignition_bytes =
         fs::read(out).with_context(|| format!("reading back {}", out.display()))?;
     command(
@@ -99,6 +101,10 @@ impl VmTarget {
         format!("{LIBVIRT_IMAGES}/{}.ign", self.vm_name())
     }
 
+    fn live_initrd_path(&self) -> String {
+        format!("{LIBVIRT_IMAGES}/{}.live-initrd.img", self.vm_name())
+    }
+
     /// Stable per DPU, so reruns keep their DHCP leases.
     fn nic_mac(&self, role: &str) -> String {
         dpu_vm_nic_mac(&self.dpu, role)
@@ -130,8 +136,8 @@ pub struct CreateVmArgs {
     /// BlueField serial number for the VM's SMBIOS (system and baseboard), as on a real DPU.
     #[arg(long)]
     serial: Option<String>,
-    /// RHCOS stream of the base disk image.
-    #[arg(long, env = "RHCOS_STREAM", default_value = "4.22")]
+    /// RHCOS stream of the BlueField installer BFB.
+    #[arg(long, env = "RHCOS_STREAM", default_value = "4.22-el10")]
     rhcos_stream: String,
     /// The aarch64 dpusim binary to install on the DPU. Default: this binary on aarch64, else
     /// target/aarch64-unknown-linux-musl/release/dpusim of this crate.
@@ -232,7 +238,13 @@ fn delete(target: &VmTarget) -> Result<()> {
         }
         hypervisor.run(&["virsh", "undefine", "--nvram", &vm_name])?;
     }
-    hypervisor.run(&["rm", "-f", &target.disk_path(), &target.ignition_path()])?;
+    hypervisor.run(&[
+        "rm",
+        "-f",
+        &target.disk_path(),
+        &target.ignition_path(),
+        &target.live_initrd_path(),
+    ])?;
     println!("removed {vm_name}");
     Ok(())
 }
@@ -253,17 +265,24 @@ fn create(create_args: &CreateVmArgs) -> Result<()> {
     hypervisor.run(&["chmod", "0600", &ignition_path])?;
     hypervisor.run(&["chcon", "-t", "virt_content_t", &ignition_path])?;
 
-    let base_image = ensure_base_image(&hypervisor, &create_args.rhcos_stream)?;
+    let live_boot = ensure_live_boot(&hypervisor, &create_args.rhcos_stream)?;
+    let live_initrd = target.live_initrd_path();
+    hypervisor.run(&[
+        "cp",
+        "--reflink=auto",
+        &format!("{live_boot}/initramfs.img"),
+        &live_initrd,
+    ])?;
+    hypervisor.run(&["chmod", "0600", &live_initrd])?;
+    hypervisor
+        .command(&["python3", "-", &ignition_path, &live_initrd])?
+        .run_with_stdin(include_bytes!("append_live_ignition.py"))?;
     hypervisor.run(&[
         "qemu-img",
         "create",
         "-q",
         "-f",
         "qcow2",
-        "-F",
-        "qcow2",
-        "-b",
-        &base_image,
         &target.disk_path(),
         "60G",
     ])?;
@@ -272,8 +291,47 @@ fn create(create_args: &CreateVmArgs) -> Result<()> {
         tmfifo: link_mtu(&hypervisor, create_args.tmfifo_bridge.as_deref())?,
         uplink: link_mtu(&hypervisor, create_args.uplink_bridge.as_deref())?,
     };
-    let install_args = virt_install_args(create_args, &ignition_path, &link_mtus);
-    hypervisor.run(&install_args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let mut args = virt_install_args(create_args, &link_mtus);
+    args.extend(["--print-xml=1".into(), "--import".into()]);
+    let installed_xml = hypervisor.read(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let live_xml = live_boot_xml(
+        &installed_xml,
+        &format!("{live_boot}/vmlinuz"),
+        &live_initrd,
+    )?;
+    let console_log = format!("/var/log/libvirt/qemu/{}.console.log", target.vm_name());
+    hypervisor.run(&["rm", "-f", &console_log])?;
+    hypervisor
+        .command(&["virsh", "create", "/dev/stdin"])?
+        .run_with_stdin(live_xml.as_bytes())?;
+    hypervisor
+        .command(&["virsh", "define", "/dev/stdin"])?
+        .run_with_stdin(installed_xml.as_bytes())?;
+    // Boot the persistent definition only after the installer requests a reboot, so
+    // the installed system never sees the live Ignition again.
+    hypervisor.run(&[
+        "sh",
+        "-ec",
+        r#"
+        for i in $(seq 1 180); do
+            if [ "$(LC_ALL=C virsh domstate "$1")" = 'shut off' ]; then
+                if grep -Fq 'Installation complete.' "$2"; then
+                    rm -f -- "$3"
+                    exec virsh start "$1"
+                fi
+                echo "RHCOS installer stopped without completing; see $2" >&2
+                exit 1
+            fi
+            sleep 2
+        done
+        echo "Timed out waiting for the RHCOS installer to reboot $1; see $2" >&2
+        exit 1
+    "#,
+        "sh",
+        &target.vm_name(),
+        &console_log,
+        &live_initrd,
+    ])?;
 
     let extra_nics: String = [
         create_args
@@ -324,11 +382,7 @@ pub(crate) fn link_mtu(hypervisor: &Hypervisor, bridge: Option<&str>) -> Result<
         .transpose()
 }
 
-fn virt_install_args(
-    create_args: &CreateVmArgs,
-    ignition_path: &str,
-    link_mtus: &LinkMtus,
-) -> Vec<String> {
+fn virt_install_args(create_args: &CreateVmArgs, link_mtus: &LinkMtus) -> Vec<String> {
     let target = &create_args.target;
     let with_mtu = |nic: Option<(String, String)>, mtu: Option<u32>| {
         nic.map(|(bridge, mac)| (bridge, mac, mtu))
@@ -371,7 +425,6 @@ fn virt_install_args(
         "--arch=aarch64".to_owned(),
         "--machine=virt".to_owned(),
         "--boot=uefi".to_owned(),
-        "--import".to_owned(),
         format!("--vcpus={}", create_args.vcpus),
         format!("--memory={}", create_args.memory),
         "--osinfo=detect=on,require=off".to_owned(),
@@ -392,11 +445,14 @@ fn virt_install_args(
             "--sysinfo=smbios,system.manufacturer=Nvidia,system.product=BlueField-3{},baseBoard.manufacturer=Nvidia,baseBoard.product=BlueField-3{}",
             serial.0, serial.1
         ),
-        format!("--qemu-commandline=-fw_cfg name=opt/com.coreos/config,file={ignition_path}"),
         // Every DPU's tmfifo NIC has the same MAC, as on BlueFields; each is on its own link.
         "--check=mac_in_use=off".to_owned(),
         "--graphics=none".to_owned(),
         "--noautoconsole".to_owned(),
+        format!(
+            "--serial=pty,log.file=/var/log/libvirt/qemu/{}.console.log,log.append=on",
+            target.vm_name()
+        ),
     ];
     words
         .into_iter()
@@ -405,34 +461,45 @@ fn virt_install_args(
         .collect()
 }
 
-/// The RHCOS aarch64 QEMU image all DPU VMs on the hypervisor share (thin
-/// overlays), downloaded on first use.
-fn ensure_base_image(hypervisor: &Hypervisor, rhcos_stream: &str) -> Result<String> {
-    let base_image = format!("{LIBVIRT_IMAGES}/rhcos-{rhcos_stream}-aarch64-qemu.qcow2");
-    if hypervisor.succeeds(&["test", "-f", &base_image])? {
-        return Ok(base_image);
+fn live_boot_xml(installed: &str, kernel: &str, initrd: &str) -> Result<String> {
+    // virt-install's --install strips UEFI and stages temporary kernel files. Keep the
+    // persistent domain's UEFI setup: the installer writes an EFI boot entry to its NVRAM.
+    for marker in ["</os>", "</domain>"] {
+        anyhow::ensure!(
+            installed.matches(marker).count() == 1,
+            "missing or duplicate domain XML marker {marker}"
+        );
     }
-    let mirror = format!(
-        "https://mirror.openshift.com/pub/openshift-v4/aarch64/dependencies/rhcos/{rhcos_stream}/latest"
+    let escape = |path: &str| {
+        path.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\'', "&apos;")
+    };
+    let kernel = escape(kernel);
+    let initrd = escape(initrd);
+    Ok(installed
+        .replace("</os>", &format!("  <kernel>{kernel}</kernel>\n    <initrd>{initrd}</initrd>\n    <cmdline>console=ttyAMA0 ignition.firstboot ignition.platform.id=qemu</cmdline>\n  </os>"))
+        .replace("<on_reboot>restart</on_reboot>", "")
+        .replace("</domain>", "  <on_reboot>destroy</on_reboot>\n</domain>"))
+}
+
+fn ensure_live_boot(hypervisor: &Hypervisor, rhcos_stream: &str) -> Result<String> {
+    anyhow::ensure!(
+        !rhcos_stream.is_empty()
+            && rhcos_stream
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-'),
+        "invalid RHCOS stream"
     );
-    let checksums = hypervisor.read(&["curl", "-sSf", &format!("{mirror}/sha256sum.txt")])?;
-    let image_file = checksums
-        .split_whitespace()
-        .find(|word| word.starts_with("rhcos-") && word.ends_with("qemu.aarch64.qcow2.gz"))
-        .with_context(|| format!("no RHCOS aarch64 QEMU image in {mirror}/sha256sum.txt"))?;
-    let download = format!("{base_image}.download");
-    let compressed_download = format!("{download}.gz");
-    println!("downloading {image_file} to {}", hypervisor.ssh_target);
-    hypervisor.run(&[
-        "curl",
-        "-sSf",
-        "-o",
-        &compressed_download,
-        &format!("{mirror}/{image_file}"),
-    ])?;
-    hypervisor.run(&["gunzip", "-f", &compressed_download])?;
-    hypervisor.run(&["mv", &download, &base_image])?;
-    Ok(base_image)
+    let cache = format!("{LIBVIRT_IMAGES}/rhcos-{rhcos_stream}-bluefield-live");
+    let source = format!(
+        "https://mirror.openshift.com/pub/openshift-v4/aarch64/dependencies/rhcos/{rhcos_stream}/latest/rhcos-nvidiabluefield.aarch64.bfb"
+    );
+    hypervisor
+        .command(&["python3", "-", &cache, &source])?
+        .run_with_stdin(include_bytes!("extract_rhcos_live.py"))?;
+    Ok(cache)
 }
 
 #[cfg(test)]
@@ -471,6 +538,18 @@ mod tests {
     }
 
     #[test]
+    fn live_boot_keeps_uefi_and_does_not_reboot_into_installer() -> Result<()> {
+        let installed = r#"<domain><os firmware="efi"><type>hvm</type></os></domain>"#;
+        let live = live_boot_xml(installed, "/boot/test/vmlinuz", "/vm/test.initrd")?;
+        xmltree::Element::parse(live.as_bytes())?;
+        assert!(live.contains(r#"<os firmware="efi">"#));
+        assert!(live.contains("<kernel>/boot/test/vmlinuz</kernel>"));
+        assert!(live.contains("<on_reboot>destroy</on_reboot>"));
+        assert!(live.contains("<initrd>/vm/test.initrd</initrd>"));
+        Ok(())
+    }
+
+    #[test]
     fn virt_install_puts_mgmt_wire_tmfifo_uplink_nics_in_order() -> Result<()> {
         let cli = CreateVmCli::try_parse_from([
             "create",
@@ -489,8 +568,7 @@ mod tests {
             tmfifo: Some(1450),
             uplink: Some(9000),
         };
-        let install_args =
-            virt_install_args(&cli.create_args, "/images/dpusim-my-dpu.ign", &link_mtus);
+        let install_args = virt_install_args(&cli.create_args, &link_mtus);
         let networks: Vec<&str> = install_args
             .iter()
             .zip(install_args.iter().skip(1))
@@ -515,10 +593,7 @@ mod tests {
             install_args.iter().take(3).collect::<Vec<_>>(),
             ["virt-install", "--name", "dpusim-my-dpu"]
         );
-        assert!(install_args.contains(
-            &"--qemu-commandline=-fw_cfg name=opt/com.coreos/config,file=/images/dpusim-my-dpu.ign"
-                .to_owned()
-        ));
+        assert!(!install_args.iter().any(|arg| arg.contains("fw_cfg")));
         Ok(())
     }
 }

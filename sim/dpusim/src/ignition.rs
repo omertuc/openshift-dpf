@@ -93,6 +93,27 @@ const BR_COMM_CH_CONNECTION: &str =
 const PF0VF0_CONNECTION: &str = "/etc/NetworkManager/system-connections/pf0vf0.nmconnection";
 const DPUSIM_ON_DPU: &str = "/usr/local/bin/dpusim";
 
+// Zero Trust doesn't use tmfifo, but the upstream unit waits for its device before
+// running the script that exits early in this mode.
+const DUMMY_TMFIFO_UNIT_NAME: &str = "dpusim-dummy-tmfifo.service";
+const DUMMY_TMFIFO_UNIT: &str = "[Unit]
+Description=Provide the unused tmfifo device for Zero Trust (simulation)
+Before=tmfifo-agent-link.service
+ConditionPathExists=!/sys/class/net/tmfifo_net0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip link add name tmfifo_net0 type dummy
+
+[Install]
+RequiredBy=tmfifo-agent-link.service
+";
+const DUMMY_TMFIFO_NM_CONFIG: &str = "[device-dpusim-tmfifo]
+match-device=interface-name:tmfifo_net0
+managed=0
+";
+
 const OVS_SIM_UNIT: &str = "[Unit]
 Description=DPF OVS setup without BlueField hardware (simulation)
 After=network.target openvswitch.service
@@ -218,10 +239,13 @@ pub fn dpu_ignition(
                 .any(|line| line.trim() == "DPUMode=zero-trust")
     });
     added_files.extend(installer_files);
-    let agent = Agent {
-        runs: zero_trust || machine.tmfifo_mac.is_some(),
-        tmfifo: machine.tmfifo_mac.is_some(),
-    };
+    let agent = Agent::new(zero_trust, machine.tmfifo_mac.is_some());
+    if agent.dummy_tmfifo {
+        added_files.push(IgnitionFile::new(
+            "/etc/NetworkManager/conf.d/90-dpusim-dummy-tmfifo.conf",
+            DUMMY_TMFIFO_NM_CONFIG,
+        ));
+    }
     if agent.runs {
         added_files.extend(agent_hw_files());
     }
@@ -239,9 +263,18 @@ pub fn dpu_ignition(
 struct Agent {
     runs: bool,
     tmfifo: bool,
+    dummy_tmfifo: bool,
 }
 
 impl Agent {
+    fn new(zero_trust: bool, tmfifo: bool) -> Self {
+        Self {
+            runs: zero_trust || tmfifo,
+            tmfifo,
+            dummy_tmfifo: zero_trust && !tmfifo,
+        }
+    }
+
     fn keeps(self, unit: &str) -> bool {
         (self.runs && AGENT_UNITS.contains(&unit)) || (self.tmfifo && TMFIFO_UNITS.contains(&unit))
     }
@@ -397,6 +430,42 @@ fn agent_hw_files() -> Vec<IgnitionFile> {
         .collect()
 }
 
+/// Reuse the real live installer, changing only assumptions about the simulated hardware.
+pub fn live_installer_ignition(bfcfg: &str, target: &Value) -> Result<Value> {
+    const SCRIPT: &str = "/usr/local/bin/install-rhcos-dpf.sh";
+    const TARGET: &str = "/var/target.ign";
+    let mut live: Value = serde_json::from_str(bfcfg).context("parsing live Ignition")?;
+    let mut script = String::from_utf8(file_contents(&live, SCRIPT)?)?;
+    for (old, new) in [
+        ("\nBLOCK_DEVICE=/dev/nvme0n1\n", "\nBLOCK_DEVICE=/dev/vda\n"),
+        (
+            "        error \"Hardware\" \"No devices found\"\n        exit 1\n",
+            "        log \"INFO: No physical ConnectX devices in dpusim\"\n",
+        ),
+    ] {
+        anyhow::ensure!(
+            script.matches(old).count() == 1,
+            "unexpected live installer script: {old:?}"
+        );
+        script = script.replacen(old, new, 1);
+    }
+    // QEMU virt's PL011 is at 0x09000000; the DPUFlavor can repeat the hardware address.
+    script = script.replace("earlycon=pl011,0x13010000", "earlycon=pl011,0x09000000");
+    script = script.replace(
+        "    for param in $FLAVOR_KARGS; do",
+        "    FLAVOR_KARGS=${FLAVOR_KARGS//earlycon=pl011,0x13010000/earlycon=pl011,0x09000000}\n    for param in $FLAVOR_KARGS; do",
+    );
+    let files = array_at(&mut live, &["storage", "files"])?;
+    for file in [
+        IgnitionFile::new(SCRIPT, script.into_bytes()).mode(0o755),
+        IgnitionFile::new(TARGET, serde_json::to_vec(target)?).mode(0o600),
+    ] {
+        files.retain(|entry| entry["path"].as_str() != Some(file.path));
+        files.push(file.to_json()?);
+    }
+    Ok(live)
+}
+
 const DPF_ENVIRONMENT: &str = "/etc/dpf/environment";
 const AGENT_BOOTSTRAP_KUBECONFIG: &str = "/var/lib/dpf/dpuagent/bootstrap-kubeconfig";
 
@@ -476,6 +545,11 @@ fn mask_hardware_units(target: &mut Value, agent: Agent) -> Result<usize> {
     units.push(json!({"name": "dpf-ovs-sim.service", "enabled": true, "contents": OVS_SIM_UNIT}));
     if agent.runs {
         units.push(json!({"name": "dpusim-agent-hw.service", "enabled": true, "contents": agent_hw::SETUP_UNIT}));
+    }
+    if agent.dummy_tmfifo {
+        units.push(
+            json!({"name": DUMMY_TMFIFO_UNIT_NAME, "enabled": true, "contents": DUMMY_TMFIFO_UNIT}),
+        );
     }
     units.push(json!({
         "name": "dpf-ovs-sim-system-ports.service",
@@ -633,6 +707,52 @@ pub fn write_ignition(path: &Path, ignition: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dummy_tmfifo_is_only_added_for_zero_trust_without_a_real_link() -> Result<()> {
+        for (zero_trust, tmfifo) in [(true, false), (true, true), (false, false), (false, true)] {
+            let agent = Agent::new(zero_trust, tmfifo);
+            let mut target = json!({"systemd": {"units": [
+                {"name": "tmfifo-agent-link.service", "enabled": true},
+            ]}});
+            mask_hardware_units(&mut target, agent)?;
+            let units = target["systemd"]["units"].as_array().unwrap();
+            let fake = units
+                .iter()
+                .find(|unit| unit["name"] == DUMMY_TMFIFO_UNIT_NAME);
+            assert_eq!(fake.is_some(), zero_trust && !tmfifo);
+            if let Some(unit) = fake {
+                assert_eq!(unit["enabled"], true);
+                assert_ne!(units[0]["mask"], true);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_boot_leaves_the_registry_ca_for_the_installer_to_copy() -> Result<()> {
+        let script = "/usr/local/bin/install-rhcos-dpf.sh";
+        let ca = "/etc/pki/ca-trust/source/anchors/dpf-ca.crt";
+        let source = concat!(
+            "#!/bin/bash\nBLOCK_DEVICE=/dev/nvme0n1\n",
+            "        error \"Hardware\" \"No devices found\"\n        exit 1\n",
+        );
+        let live = json!({"storage": {"files": [
+            IgnitionFile::new(script, source.as_bytes()).to_json()?,
+            IgnitionFile::new(ca, &b"test CA"[..]).to_json()?,
+        ]}});
+        let target = json!({"ignition": {"version": "3.4.0"}});
+        let patched = live_installer_ignition(&live.to_string(), &target)?;
+        let patched_script = String::from_utf8(file_contents(&patched, script)?)?;
+        assert!(patched_script.contains("BLOCK_DEVICE=/dev/vda"));
+        assert!(!patched_script.contains("exit 1"));
+        assert_eq!(file_contents(&patched, ca)?, b"test CA");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&file_contents(&patched, "/var/target.ign")?)?,
+            target
+        );
+        Ok(())
+    }
 
     #[test]
     fn control_plane_mtu_is_the_management_networks() {

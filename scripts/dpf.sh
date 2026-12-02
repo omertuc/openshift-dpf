@@ -549,15 +549,18 @@ function wait_for_dpf_provisioning_api() {
 
 function apply_zero_trust_dpu_discovery() {
     local inventory_dir="${GENERATED_DIR}/zero-trust-inventory"
-    local discovery_manifest="${inventory_dir}/dpudiscovery.yaml"
+    local manifest found=false
 
-    if [ ! -f "${discovery_manifest}" ]; then
-        log [ERROR] "Zero Trust DPUDiscovery manifest not found: ${discovery_manifest}"
+    for manifest in "${inventory_dir}"/dpudiscovery*.yaml; do
+        [ -f "${manifest}" ] || continue
+        found=true
+        log [INFO] "Applying Zero Trust DPUDiscovery through Redfish/OOB: ${manifest##*/}"
+        apply_manifest "${manifest}" true || return 1
+    done
+    if [ "${found}" = false ]; then
+        log [ERROR] "No Zero Trust DPUDiscovery manifests found in ${inventory_dir}"
         return 1
     fi
-
-    log [INFO] "Applying Zero Trust DPUDiscovery through Redfish/OOB"
-    apply_manifest "${discovery_manifest}" true
 }
 
 function print_zero_trust_dpudevices() {
