@@ -114,6 +114,28 @@ match-device=interface-name:tmfifo_net0
 managed=0
 ";
 
+// The pinned BlueField image's tmpfiles rules treat /var/lib/selinux/targeted
+// as a store directory, even when the preceding RHCOS deployment left
+// /var/lib/selinux as a symlink to /etc/selinux. Restore the booted policy's
+// labels after tmpfiles and before D-Bus tries to read its SELinux contexts.
+const SELINUX_LABEL_UNIT_NAME: &str = "dpusim-selinux-labels.service";
+const SELINUX_LABEL_UNIT: &str = "[Unit]
+Description=Restore SELinux configuration labels after tmpfiles (simulation)
+DefaultDependencies=no
+After=systemd-tmpfiles-setup.service
+Before=sysinit.target dbus-broker.service shutdown.target
+Conflicts=shutdown.target
+ConditionSecurity=selinux
+ConditionPathIsSymbolicLink=/var/lib/selinux
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/restorecon -iv /etc/selinux/targeted /etc/selinux/tmp
+
+[Install]
+WantedBy=sysinit.target
+";
+
 const OVS_SIM_UNIT: &str = "[Unit]
 Description=DPF OVS setup without BlueField hardware (simulation)
 After=network.target openvswitch.service
@@ -543,6 +565,7 @@ fn mask_hardware_units(target: &mut Value, agent: Agent) -> Result<usize> {
         })
         .collect();
     units.push(json!({"name": "dpf-ovs-sim.service", "enabled": true, "contents": OVS_SIM_UNIT}));
+    units.push(json!({"name": SELINUX_LABEL_UNIT_NAME, "enabled": true, "contents": SELINUX_LABEL_UNIT}));
     if agent.runs {
         units.push(json!({"name": "dpusim-agent-hw.service", "enabled": true, "contents": agent_hw::SETUP_UNIT}));
     }
@@ -726,6 +749,21 @@ mod tests {
                 assert_ne!(units[0]["mask"], true);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_ignition_enables_the_selinux_label_repair() -> Result<()> {
+        let mut target = json!({"systemd": {}});
+        mask_hardware_units(&mut target, Agent::new(true, false))?;
+        let unit = target["systemd"]["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|unit| unit["name"] == SELINUX_LABEL_UNIT_NAME)
+            .unwrap();
+        assert_eq!(unit["enabled"], true);
+        assert_eq!(unit["contents"], SELINUX_LABEL_UNIT);
         Ok(())
     }
 
