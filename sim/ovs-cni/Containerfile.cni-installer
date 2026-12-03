@@ -1,0 +1,4 @@
+# Keep the installer and its other plugins; replace only ovs with the patched build.
+ARG CNI_INSTALLER_IMAGE
+FROM ${CNI_INSTALLER_IMAGE}
+COPY --chown=65532:65532 --chmod=755 ovs /opt/cnis/ovs

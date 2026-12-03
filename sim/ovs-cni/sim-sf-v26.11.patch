@@ -1,0 +1,149 @@
+diff --git a/internal/cni/dpf-ovs-cni/plugin/plugin.go b/internal/cni/dpf-ovs-cni/plugin/plugin.go
+index 2c1f1a80..e7d6cfb2 100644
+--- a/internal/cni/dpf-ovs-cni/plugin/plugin.go
++++ b/internal/cni/dpf-ovs-cni/plugin/plugin.go
+@@ -31,6 +31,7 @@ import (
+ 	"net"
+ 	"runtime"
+ 	"sort"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/nvidia/doca-platform/internal/cni/dpf-ovs-cni/config"
+@@ -129,7 +130,18 @@ func IPAddrToHWAddr(ip net.IP) net.HardwareAddr {
+ 	return net.HardwareAddr{0x0A, 0x58, hash[0], hash[1], hash[2], hash[3]}
+ }
+ 
++// dpusim advertises SFs that use a veth, not a hardware auxiliary device.
++func isSimSF(deviceID string) bool { return strings.HasPrefix(deviceID, "sim-sf-") }
++
++func simSFPortName(containerID, ifName string) string {
++	return fmt.Sprintf("ssf%x", sha256.Sum256([]byte(containerID+"/"+ifName)))[:15]
++}
++
+ func (d *DpfCNI) setupVeth(contNetns ns.NetNS, contIfaceName string, requestedMac string, mtu int) (*current.Interface, *current.Interface, error) {
++	return d.setupVethPair(contNetns, contIfaceName, requestedMac, mtu, "")
++}
++
++func (d *DpfCNI) setupVethPair(contNetns ns.NetNS, contIfaceName string, requestedMac string, mtu int, hostName string) (*current.Interface, *current.Interface, error) {
+ 	hostIface := &current.Interface{}
+ 	contIface := &current.Interface{}
+ 
+@@ -137,7 +149,13 @@ func (d *DpfCNI) setupVeth(contNetns ns.NetNS, contIfaceName string, requestedMa
+ 	// this we will make sure that both ends of the veth pair will be removed
+ 	// when the container is gone.
+ 	err := contNetns.Do(func(hostNetns ns.NetNS) error {
+-		hostVeth, containerVeth, err := d.Network.SetupVeth(contIfaceName, mtu, requestedMac, hostNetns)
++		var hostVeth, containerVeth net.Interface
++		var err error
++		if hostName == "" {
++			hostVeth, containerVeth, err = d.Network.SetupVeth(contIfaceName, mtu, requestedMac, hostNetns)
++		} else {
++			hostVeth, containerVeth, err = ip.SetupVethWithName(contIfaceName, hostName, mtu, requestedMac, hostNetns)
++		}
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -355,8 +373,10 @@ func (d *DpfCNI) CmdAdd(args *skel.CmdArgs) error {
+ 	}
+ 
+ 	// check if the device driver is the type of userspace driver
++	simSF := isSimSF(netconf.DeviceID)
++	hwOffload := !simSF && d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID)
+ 	userspaceMode := false
+-	if d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID) {
++	if hwOffload {
+ 		if d.Sriov.IsPCIDeviceName(netconf.DeviceID) {
+ 			userspaceMode, err = d.Sriov.HasUserspaceDriver(netconf.DeviceID)
+ 			if err != nil {
+@@ -382,7 +402,7 @@ func (d *DpfCNI) CmdAdd(args *skel.CmdArgs) error {
+ 
+ 	// userspace driver does not create a network interface for the VF on the host
+ 	var origIfName string
+-	if d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID) && !userspaceMode {
++	if hwOffload && !userspaceMode {
+ 		if d.Sriov.IsPCIDeviceName(netconf.DeviceID) {
+ 			origIfName, err = d.Sriov.GetVFLinkName(netconf.DeviceID)
+ 		} else { // Auxiliary network device
+@@ -400,7 +420,15 @@ func (d *DpfCNI) CmdAdd(args *skel.CmdArgs) error {
+ 	}
+ 
+ 	var hostIface, contIface *current.Interface
+-	if d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID) {
++	interfaceType := netconf.InterfaceType
++	if simSF {
++		// A simulated SF is a regular kernel veth, even for NADs that request a DPDK port.
++		interfaceType = ""
++		hostIface, contIface, err = d.setupVethPair(contNetns, args.IfName, mac, mtu, simSFPortName(args.ContainerID, args.IfName))
++		if err != nil {
++			return err
++		}
++	} else if hwOffload {
+ 		hostIface, contIface, err = d.Sriov.SetupSriovInterface(contNetns, args.ContainerID, args.IfName, mac, mtu, netconf.DeviceID, userspaceMode)
+ 		if err != nil {
+ 			return err
+@@ -441,7 +469,7 @@ func (d *DpfCNI) CmdAdd(args *skel.CmdArgs) error {
+ 
+ 	if err = d.attachIfaceToBridge(ctx, api, bridgeName, hostIface.Name, contIface,
+ 		netconf.OfportRequest, vlanTagNum, trunks,
+-		portType, netconf.InterfaceType, mtu, args.Netns,
++		portType, interfaceType, mtu, args.Netns,
+ 		ovnPort, contPodUid, dpfId); err != nil {
+ 		return err
+ 	}
+@@ -520,7 +548,7 @@ func (d *DpfCNI) CmdAdd(args *skel.CmdArgs) error {
+ 		}
+ 
+ 		err = contNetns.Do(func(_ ns.NetNS) error {
+-			if mac == "" && !d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID) && len(newResult.IPs) >= 1 {
++			if mac == "" && !hwOffload && len(newResult.IPs) >= 1 {
+ 				containerMac := IPAddrToHWAddr(newResult.IPs[0].Address.IP)
+ 				exists, err := d.Network.LinkExists(args.IfName)
+ 				if err != nil {
+@@ -658,7 +686,8 @@ func (d *DpfCNI) CmdDel(args *skel.CmdArgs) error {
+ 		}
+ 	}
+ 
+-	if args.Netns == "" {
++	simSF := isSimSF(cache.Netconf.DeviceID)
++	if args.Netns == "" && !simSF {
+ 		// For empty netns: verify port exists by dpfID before deletion, don't rely on deviceID alone.
+ 		if dpfId != "" {
+ 			_, err := api.GetIfaceWithExternalIDs(ctx, map[string]string{ovsutils.DPFIDKey: dpfId})
+@@ -697,7 +726,14 @@ func (d *DpfCNI) CmdDel(args *skel.CmdArgs) error {
+ 	// Unlike veth pair, OVS port will not be automatically removed when
+ 	// container namespace is gone. Find port matching DEL arguments and remove
+ 	// it explicitly.
+-	portName, portFound, err := getOvsPortForContIface(ctx, api, args.IfName, args.Netns)
++	var portName string
++	var portFound bool
++	if simSF {
++		portName = simSFPortName(args.ContainerID, args.IfName)
++		portFound = true
++	} else {
++		portName, portFound, err = getOvsPortForContIface(ctx, api, args.IfName, args.Netns)
++	}
+ 	if err != nil {
+ 		// aserdean: Just log the error. The port might be removed by another enitity.
+ 		log.Printf("Failed to obtain OVS port for given connection: %v. For args.IfName: %v and args.Netns: %v. Ignoring error!", err, args.IfName, args.Netns)
+@@ -723,7 +759,10 @@ func (d *DpfCNI) CmdDel(args *skel.CmdArgs) error {
+ 		}
+ 	}
+ 
+-	if d.Sriov.IsOvsHardwareOffloadEnabled(cache.Netconf.DeviceID) {
++	if simSF && args.Netns == "" {
++		return nil
++	}
++	if !simSF && d.Sriov.IsOvsHardwareOffloadEnabled(cache.Netconf.DeviceID) {
+ 		// there is no network interface in case of userspace driver, so OrigIfName is empty
+ 		if !cache.UserspaceMode {
+ 			err = d.Sriov.ReleaseVF(args, cache.OrigIfName)
+@@ -763,7 +802,7 @@ func (d *DpfCNI) CmdCheck(args *skel.CmdArgs) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	ovsHWOffloadEnable := d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID)
++	ovsHWOffloadEnable := !isSimSF(netconf.DeviceID) && d.Sriov.IsOvsHardwareOffloadEnabled(netconf.DeviceID)
+ 
+ 	envArgs, err := getEnvArgs(args.Args)
+ 	if err != nil {
