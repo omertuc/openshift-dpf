@@ -24,6 +24,7 @@ use crate::links::{ensure_bridge, ensure_veth, ip, link_exists, link_with_mac};
 use crate::trunk::{TrunkedVf, trunked_vfs};
 
 pub const SIM_ENV_PATH: &str = "/etc/dpf/sim.env";
+const DPF_ENV_PATH: &str = "/etc/dpf/environment";
 /// MAC of the NIC that is the trunk to the host.
 pub const SIM_WIRE_MAC: &str = "SIM_WIRE_MAC";
 /// MAC the host PF has, which its representor carries too.
@@ -41,11 +42,11 @@ struct SimEnv {
 }
 
 impl SimEnv {
-    fn load() -> Result<Self> {
-        let text = match fs::read_to_string(SIM_ENV_PATH) {
+    fn load(path: &str) -> Result<Self> {
+        let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error).with_context(|| format!("reading {SIM_ENV_PATH}")),
+            Err(error) => return Err(error).with_context(|| format!("reading {path}")),
         };
         let file_values = text
             .lines()
@@ -93,7 +94,8 @@ pub fn run(dpu_ovs_args: &DpuOvsArgs) -> Result<()> {
     if dpu_ovs_args.keep_system_ports {
         return keep_system_ports();
     }
-    let sim_env = SimEnv::load()?;
+    let sim_env = SimEnv::load(SIM_ENV_PATH)?;
+    let dpf_mode = SimEnv::load(DPF_ENV_PATH)?.get("DPUMode");
     let mtu: u32 = sim_env.get_number("MTU", 9000)?;
     let vfs_per_pf: u16 = sim_env.get_number("SIM_NUM_VFS", 7)?;
 
@@ -105,7 +107,7 @@ pub fn run(dpu_ovs_args: &DpuOvsArgs) -> Result<()> {
     UPLINKS
         .into_iter()
         .try_for_each(|uplink| prepare_uplink(uplink, mtu))?;
-    build_ovs_bridges()?;
+    build_ovs_bridges(host_pf_bridge(dpf_mode.as_deref()))?;
     ["br-ovn", "br-dpu"]
         .into_iter()
         .try_for_each(|bridge| ip(["link", "set", bridge, "mtu", &mtu.to_string(), "up"]))
@@ -191,7 +193,17 @@ fn ovs_vsctl<const N: usize>(args: [&str; N]) -> Result<()> {
     command("ovs-vsctl", ["--timeout", "15"]).args(args).run()
 }
 
-fn build_ovs_bridges() -> Result<()> {
+fn host_pf_bridge(dpu_mode: Option<&str>) -> &'static str {
+    // In Zero Trust, DPF service chains connect the host PF directly to HBN
+    // on br-sfc. Host-trusted OVN-Kubernetes owns it on br-dpu instead.
+    if dpu_mode == Some("zero-trust") {
+        "br-sfc"
+    } else {
+        "br-dpu"
+    }
+}
+
+fn build_ovs_bridges(host_pf_bridge: &str) -> Result<()> {
     ovs_vsctl([
         "set",
         "Open_vSwitch",
@@ -251,7 +263,7 @@ fn build_ovs_bridges() -> Result<()> {
     ovs_vsctl([
         "--may-exist",
         "add-port",
-        "br-dpu",
+        host_pf_bridge,
         HOST_PF_REPRESENTOR,
         "--",
         "set",
@@ -345,4 +357,16 @@ fn fix_dpdk_ports() -> Result<()> {
             println!("{name}: type=dpdk -> type=system");
             ovs_vsctl(["set", "Interface", name, "type=system"])
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_pf_bridge;
+
+    #[test]
+    fn host_pf_uses_the_bridge_owned_by_its_trust_mode() {
+        assert_eq!(host_pf_bridge(Some("zero-trust")), "br-sfc");
+        assert_eq!(host_pf_bridge(Some("trusted")), "br-dpu");
+        assert_eq!(host_pf_bridge(None), "br-dpu");
+    }
 }

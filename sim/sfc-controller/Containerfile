@@ -1,0 +1,4 @@
+# Keep the shared DPF system image intact except for its DPU-side SFC controller.
+ARG DPF_SYSTEM_IMAGE
+FROM ${DPF_SYSTEM_IMAGE}
+COPY --chown=65532:65532 --chmod=755 sfc-controller /sfc-controller

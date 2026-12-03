@@ -93,13 +93,16 @@ const BR_COMM_CH_CONNECTION: &str =
 const PF0VF0_CONNECTION: &str = "/etc/NetworkManager/system-connections/pf0vf0.nmconnection";
 const DPUSIM_ON_DPU: &str = "/usr/local/bin/dpusim";
 
-// The normal CNI installer copies ovs onto the guest. Redirect only its image
-// repository on simulated DPUs; keep the requested version tag and never fall
-// back to the unpatched installer if that version hasn't been published.
-const CNI_INSTALLER_REGISTRY_PATH: &str = "/etc/containers/registries.conf.d/90-dpusim-cni-installer.conf";
-const CNI_INSTALLER_REGISTRY: &str = r#"[[registry]]
+// Only simulator guests redirect these repositories. Preserve the requested
+// version tag and fail the pull if a matching simulator image is unavailable.
+const SIM_DPF_REGISTRIES_PATH: &str = "/etc/containers/registries.conf.d/90-dpusim-dpf.conf";
+const SIM_DPF_REGISTRIES: &str = r#"[[registry]]
 prefix = "quay.io/otuchfel/dpf-cni-installer"
 location = "quay.io/otuchfel/sim-dpu"
+
+[[registry]]
+prefix = "quay.io/otuchfel/dpf-system"
+location = "quay.io/otuchfel/sim-dpf-system"
 "#;
 
 // Zero Trust doesn't use tmfifo, but the upstream unit waits for its device before
@@ -259,8 +262,8 @@ pub fn dpu_ignition(
 
     let mut added_files = sim_files(&target, machine, host_node, hostname.clone(), dpusim_binary)?;
     added_files.push(IgnitionFile::new(
-        CNI_INSTALLER_REGISTRY_PATH,
-        CNI_INSTALLER_REGISTRY,
+        SIM_DPF_REGISTRIES_PATH,
+        SIM_DPF_REGISTRIES,
     ));
     // What DPF's installer (update_ignition.py) copies from the live system into the target.
     let mut installer_files = installer_files(&live);

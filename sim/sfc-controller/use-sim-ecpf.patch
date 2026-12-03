@@ -1,0 +1,21 @@
+diff --git a/cmd/sfc-controller/main.go b/cmd/sfc-controller/main.go
+index da9c14ea..1e6e5ba3 100644
+--- a/cmd/sfc-controller/main.go
++++ b/cmd/sfc-controller/main.go
+@@ -28,7 +28,6 @@ import (
+ 	"github.com/nvidia/doca-platform/internal/features"
+ 	sfccontroller "github.com/nvidia/doca-platform/internal/sfccontroller/controllers"
+ 	"github.com/nvidia/doca-platform/internal/utils/tracing"
+-	"github.com/nvidia/doca-platform/pkg/ecpf"
+ 	"github.com/nvidia/doca-platform/pkg/health"
+ 	oflow "github.com/nvidia/doca-platform/pkg/openflow"
+ 	"github.com/nvidia/doca-platform/pkg/ovsmodel"
+@@ -244,7 +243,7 @@ func main() {
+ 
+ 	ovsClient := &ovsutils.Client{Client: ovs}
+ 
+-	ecpfManager, err := ecpf.NewECPFManager()
++	ecpfManager, err := newSimECPFManager()
+ 	if err != nil {
+ 		setupLog.Error(err, "failed to create ecpf manager")
+ 		os.Exit(1)
