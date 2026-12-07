@@ -151,6 +151,8 @@ WantedBy=sysinit.target
 const OVS_SIM_UNIT: &str = "[Unit]
 Description=DPF OVS setup without BlueField hardware (simulation)
 After=network.target openvswitch.service
+# Install simulated sysfs attributes before pods bind-mount the host's /sys.
+Before=kubelet.service
 Requires=openvswitch.service
 # The boot image has no OVS; it comes with the node image MCO rebases onto.
 ConditionPathExists=/usr/bin/ovs-vsctl

@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 
 use std::thread;
 use std::time::Duration;
@@ -108,6 +109,7 @@ pub fn run(dpu_ovs_args: &DpuOvsArgs) -> Result<()> {
         .into_iter()
         .try_for_each(|uplink| prepare_uplink(uplink, mtu))?;
     build_ovs_bridges(host_pf_bridge(dpf_mode.as_deref()))?;
+    publish_host_pf_metadata()?;
     ["br-ovn", "br-dpu"]
         .into_iter()
         .try_for_each(|bridge| ip(["link", "set", bridge, "mtu", &mtu.to_string(), "up"]))
@@ -138,6 +140,44 @@ fn create_representors(mtu: u32, vfs_per_pf: u16, host_pf_mac: Option<&str>) -> 
             mtu,
         )
     })
+}
+
+/// Expose the eswitch identity on the actual veth used as the host PF representor.
+/// Veth has these sysfs files, but reading them returns EOPNOTSUPP. Bind just
+/// those files so normal consumers (including containers with /sys rbind) see
+/// the identity; we don't fabricate an interface or replace the rest of sysfs.
+fn publish_host_pf_metadata() -> Result<()> {
+    let netdev = Path::new("/sys/class/net").join(HOST_PF_REPRESENTOR);
+    let mac = fs::read_to_string(netdev.join("address"))
+        .context("reading the simulated host PF representor MAC")?;
+    let switch_id = switch_id_from_mac(&mac)?;
+    let runtime = Path::new("/run/dpusim/host-pf");
+    fs::create_dir_all(runtime).context("creating simulated host PF metadata directory")?;
+    for (name, value) in [("phys_port_name", "c1pf0"), ("phys_switch_id", &switch_id)] {
+        let target = netdev.join(name);
+        match fs::read_to_string(&target) {
+            Ok(current) if current.trim() == value => continue,
+            Ok(_) => bail!("unexpected existing representor metadata at {}", target.display()),
+            Err(error) if error.kind() == ErrorKind::Unsupported => (),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", target.display())),
+        }
+        let source = runtime.join(name);
+        fs::write(&source, format!("{value}\n"))
+            .with_context(|| format!("writing {}", source.display()))?;
+        if Path::new("/sys/fs/selinux/enforce").exists() {
+            command("chcon", ["--reference"]).arg(&target).arg(&source).run()?;
+        }
+        command("mount", ["-o", "bind,ro"]).arg(&source).arg(&target).run()?;
+    }
+    Ok(())
+}
+
+fn switch_id_from_mac(mac: &str) -> Result<String> {
+    let id = mac.trim().replace(':', "");
+    if id.len() != 12 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("invalid host PF representor MAC: {mac:?}");
+    }
+    Ok(id)
 }
 
 /// Puts the wire NIC and the representors' wire ends on a VLAN-filtering
@@ -361,7 +401,13 @@ fn fix_dpdk_ports() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::host_pf_bridge;
+    use super::{host_pf_bridge, switch_id_from_mac};
+
+    #[test]
+    fn eswitch_identity_uses_the_representor_mac() {
+        assert_eq!(switch_id_from_mac("06:b8:e2:95:ac:db\n").unwrap(), "06b8e295acdb");
+        assert!(switch_id_from_mac("invalid").is_err());
+    }
 
     #[test]
     fn host_pf_uses_the_bridge_owned_by_its_trust_mode() {

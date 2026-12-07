@@ -14,4 +14,6 @@ To publish a new ARM64 simulator installer, run `bash sim/ovs-cni/build-cni-inst
 
 Build the SFC variant with `bash sim/sfc-controller/build.sh /path/to/doca-platform`. It replaces only `/sfc-controller` in the DPF system image. Set `DPF_SOURCE_REF` and `DPF_SYSTEM_IMAGE` together when updating it. The guest must have pull access to the published repository.
 
+On boot, `dpusim` exposes `phys_port_name` and `phys_switch_id` on the actual host PF veth (`rep0-0`) before kubelet starts. The unmodified DPF node problem detector reads them through the guest's `/sys` mount. No health check is disabled.
+
 Simulator-generated Ignition redirects `quay.io/otuchfel/dpf-cni-installer` to `quay.io/otuchfel/sim-dpu` and `quay.io/otuchfel/dpf-system` to `quay.io/otuchfel/sim-dpf-system`. DPF still requests its regular images and tags; a missing patched tag fails the pull rather than falling back to the stock image. This applies only to simulated DPU guests; no deployment config changes or lease-time builds are needed.
