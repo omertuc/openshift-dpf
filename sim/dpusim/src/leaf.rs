@@ -387,6 +387,7 @@ fn enable_bgpd(daemons: &str) -> String {
 }
 
 /// The DPUs (peer group `dpus`, added per port) get a default route; the leaf takes theirs.
+/// EVPN also passes Zero Trust HBN routes between the DPUs, retaining their VTEP next hops.
 fn frr_config(cluster: &str) -> String {
     format!(
         "frr defaults datacenter
@@ -401,6 +402,9 @@ router bgp {LEAF_ASN}
   neighbor dpus default-originate
  exit-address-family
  address-family ipv6 unicast
+  neighbor dpus activate
+ exit-address-family
+ address-family l2vpn evpn
   neighbor dpus activate
  exit-address-family
 !
@@ -448,6 +452,13 @@ mod tests {
         assert_ne!(one.lan_mac(), two.lan_mac());
         assert!(Leaf::new("Bad_Name").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn leaf_enables_evpn_for_dpu_peers() {
+        assert!(frr_config("test").contains(
+            " address-family l2vpn evpn\n  neighbor dpus activate\n exit-address-family\n"
+        ));
     }
 
     #[test]
