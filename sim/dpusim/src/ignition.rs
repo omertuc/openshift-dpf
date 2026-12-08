@@ -281,7 +281,7 @@ pub fn dpu_ignition(
     added_files.extend(installer_files);
     let agent = Agent::new(zero_trust, machine.tmfifo_mac.is_some());
     if zero_trust {
-        added_files.extend(hbn_startup_gate_files());
+        added_files.extend(hbn_simulator_files());
     }
     if agent.dummy_tmfifo {
         added_files.push(IgnitionFile::new(
@@ -359,7 +359,7 @@ impl IgnitionFile {
     }
 }
 
-fn hbn_startup_gate_files() -> [IgnitionFile; 2] {
+fn hbn_simulator_files() -> [IgnitionFile; 3] {
     // The stock HBN chart mounts this directory into the HBN pod and its
     // Supervisor includes conf.d/*. Hide the helper from that INI glob.
     [
@@ -370,6 +370,10 @@ fn hbn_startup_gate_files() -> [IgnitionFile; 2] {
         IgnitionFile::new(
             "/var/lib/hbn/etc/supervisor/conf.d/.dpusim-wait-for-frr",
             include_str!("hbn/wait-for-frr.sh"),
+        ),
+        IgnitionFile::new(
+            "/var/lib/hbn/etc/supervisor/conf.d/99-dpusim-software-forwarding.conf",
+            include_str!("hbn/software-forwarding.conf"),
         ),
     ]
 }
