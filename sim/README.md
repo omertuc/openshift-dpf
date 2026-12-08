@@ -16,4 +16,6 @@ Build the SFC variant with `bash sim/sfc-controller/build.sh /path/to/doca-platf
 
 On boot, `dpusim` exposes `phys_port_name` and `phys_switch_id` on the actual host PF veth (`rep0-0`) before kubelet starts. The unmodified DPF node problem detector reads them through the guest's `/sys` mount. No health check is disabled.
 
+In Zero Trust, simulator Ignition adds an HBN Supervisor drop-in through the chart's existing `/var/lib/hbn/etc/supervisor/conf.d` host mount. It waits for the initial FRR startup marker before launching stock NVUE. HBN 3.4.0 can otherwise restart routing while its first launcher is still waiting for Zebra, leaving the old `watchfrr` running and BGP down. This changes startup order only on simulated DPUs; it does not modify the HBN image or configure the routing service.
+
 Simulator-generated Ignition redirects `quay.io/otuchfel/dpf-cni-installer` to `quay.io/otuchfel/sim-dpu` and `quay.io/otuchfel/dpf-system` to `quay.io/otuchfel/sim-dpf-system`. DPF still requests its regular images and tags; a missing patched tag fails the pull rather than falling back to the stock image. This applies only to simulated DPU guests; no deployment config changes or lease-time builds are needed.

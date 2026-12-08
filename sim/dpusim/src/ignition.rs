@@ -280,6 +280,9 @@ pub fn dpu_ignition(
     });
     added_files.extend(installer_files);
     let agent = Agent::new(zero_trust, machine.tmfifo_mac.is_some());
+    if zero_trust {
+        added_files.extend(hbn_startup_gate_files());
+    }
     if agent.dummy_tmfifo {
         added_files.push(IgnitionFile::new(
             "/etc/NetworkManager/conf.d/90-dpusim-dummy-tmfifo.conf",
@@ -354,6 +357,21 @@ impl IgnitionFile {
         };
         Ok(json!({"path": self.path, "mode": self.mode, "overwrite": true, "contents": contents}))
     }
+}
+
+fn hbn_startup_gate_files() -> [IgnitionFile; 2] {
+    // The stock HBN chart mounts this directory into the HBN pod and its
+    // Supervisor includes conf.d/*. Hide the helper from that INI glob.
+    [
+        IgnitionFile::new(
+            "/var/lib/hbn/etc/supervisor/conf.d/99-dpusim-nvued.conf",
+            "[program: nvued]\ncommand = /bin/bash /etc/supervisor/conf.d/.dpusim-wait-for-frr\n",
+        ),
+        IgnitionFile::new(
+            "/var/lib/hbn/etc/supervisor/conf.d/.dpusim-wait-for-frr",
+            include_str!("hbn/wait-for-frr.sh"),
+        ),
+    ]
 }
 
 /// Everything the simulation adds to the target ignition.
