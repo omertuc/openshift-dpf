@@ -493,7 +493,11 @@ fn agent_hw_files() -> Vec<IgnitionFile> {
 }
 
 /// Reuse the real live installer, changing only assumptions about the simulated hardware.
-pub fn live_installer_ignition(bfcfg: &str, target: &Value) -> Result<Value> {
+pub fn live_installer_ignition(
+    bfcfg: &str,
+    target: &Value,
+    tmfifo_mac: Option<&str>,
+) -> Result<Value> {
     const SCRIPT: &str = "/usr/local/bin/install-rhcos-dpf.sh";
     const TARGET: &str = "/var/target.ign";
     let mut live: Value = serde_json::from_str(bfcfg).context("parsing live Ignition")?;
@@ -517,6 +521,41 @@ pub fn live_installer_ignition(bfcfg: &str, target: &Value) -> Result<Value> {
         "    for param in $FLAVOR_KARGS; do",
         "    FLAVOR_KARGS=${FLAVOR_KARGS//earlycon=pl011,0x13010000/earlycon=pl011,0x09000000}\n    for param in $FLAVOR_KARGS; do",
     );
+    if let Some(mac) = tmfifo_mac {
+        // In the live initramfs udev names the virtio NIC before Ignition writes
+        // .link files. Restore the name expected by the real installer.
+        let anchor = "wait_for_host_agent() {\n";
+        anyhow::ensure!(
+            script.matches(anchor).count() == 1,
+            "missing host agent readiness function"
+        );
+        anyhow::ensure!(
+            mac.len() == 17
+                && mac.split(':').count() == 6
+                && mac
+                    .split(':')
+                    .all(|byte| byte.len() == 2 && byte.bytes().all(|b| b.is_ascii_hexdigit())),
+            "invalid tmfifo MAC"
+        );
+        let fix = r#"    if [[ ! -e /sys/class/net/tmfifo_net0 ]]; then
+        local address iface
+        for address in /sys/class/net/*/address; do
+            [[ "$(<"$address")" == '@TMFIFO_MAC@' ]] || continue
+            iface=${address%/address}
+            iface=${iface##*/}
+            ip link set "$iface" down && ip link set "$iface" name tmfifo_net0 &&
+                ip link set tmfifo_net0 up && nmcli connection up tmfifo_net0 ifname tmfifo_net0 || return 1
+            break
+        done
+        [[ -e /sys/class/net/tmfifo_net0 ]] || { log "Missing simulated tmfifo NIC"; return 1; }
+    fi
+"#;
+        script = script.replacen(
+            anchor,
+            &format!("{anchor}{}", fix.replace("@TMFIFO_MAC@", mac)),
+            1,
+        );
+    }
     let files = array_at(&mut live, &["storage", "files"])?;
     for file in [
         IgnitionFile::new(SCRIPT, script.into_bytes()).mode(0o755),
@@ -605,7 +644,9 @@ fn mask_hardware_units(target: &mut Value, agent: Agent) -> Result<usize> {
         })
         .collect();
     units.push(json!({"name": "dpf-ovs-sim.service", "enabled": true, "contents": OVS_SIM_UNIT}));
-    units.push(json!({"name": SELINUX_LABEL_UNIT_NAME, "enabled": true, "contents": SELINUX_LABEL_UNIT}));
+    units.push(
+        json!({"name": SELINUX_LABEL_UNIT_NAME, "enabled": true, "contents": SELINUX_LABEL_UNIT}),
+    );
     if agent.runs {
         units.push(json!({"name": "dpusim-agent-hw.service", "enabled": true, "contents": agent_hw::SETUP_UNIT}));
     }
@@ -814,13 +855,19 @@ mod tests {
         let source = concat!(
             "#!/bin/bash\nBLOCK_DEVICE=/dev/nvme0n1\n",
             "        error \"Hardware\" \"No devices found\"\n        exit 1\n",
+            "wait_for_host_agent() {\n    true\n}\n",
         );
         let live = json!({"storage": {"files": [
             IgnitionFile::new(script, source.as_bytes()).to_json()?,
             IgnitionFile::new(ca, &b"test CA"[..]).to_json()?,
         ]}});
         let target = json!({"ignition": {"version": "3.4.0"}});
-        let patched = live_installer_ignition(&live.to_string(), &target)?;
+        let patched = live_installer_ignition(&live.to_string(), &target, None)?;
+        let simulated =
+            live_installer_ignition(&live.to_string(), &target, Some("00:1a:ca:ff:ff:01"))?;
+        let simulated_script = String::from_utf8(file_contents(&simulated, script)?)?;
+        assert!(simulated_script.contains("00:1a:ca:ff:ff:01"));
+        assert!(simulated_script.contains("ip link set \"$iface\" name tmfifo_net0"));
         let patched_script = String::from_utf8(file_contents(&patched, script)?)?;
         assert!(patched_script.contains("BLOCK_DEVICE=/dev/vda"));
         assert!(!patched_script.contains("exit 1"));

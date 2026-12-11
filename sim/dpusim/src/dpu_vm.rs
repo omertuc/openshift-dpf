@@ -44,7 +44,10 @@ fn build_dpu_ignition(
     let bfcfg = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut target = dpu_ignition(&bfcfg, machine, source.host_node.as_deref())?;
     add_debug_ssh_key(&mut target.ignition, source.ssh_pubkey.as_deref())?;
-    write_ignition(out, &live_installer_ignition(&bfcfg, &target.ignition)?)?;
+    write_ignition(
+        out,
+        &live_installer_ignition(&bfcfg, &target.ignition, machine.tmfifo_mac.as_deref())?,
+    )?;
     let ignition_bytes =
         fs::read(out).with_context(|| format!("reading back {}", out.display()))?;
     command(
