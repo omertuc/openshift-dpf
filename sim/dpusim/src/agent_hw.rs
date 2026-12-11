@@ -72,6 +72,9 @@ pub const AGENT_DROPIN_PATH: &str =
     "/etc/systemd/system/dpu-agent.service.d/50-dpusim-agent-hw.conf";
 pub const AGENT_DROPIN: &str = "# dpusim: the dpu-agent alone sees simulated BlueField hardware
 [Unit]
+# RHCOS in the simulator has no hardware /etc/mlnx-release marker.
+ConditionPathExists=
+ConditionPathExists=/usr/local/bin/dpu-agent
 Requires=dpusim-agent-hw.service
 After=dpusim-agent-hw.service
 
