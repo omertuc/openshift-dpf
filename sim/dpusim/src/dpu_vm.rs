@@ -302,6 +302,22 @@ fn create(create_args: &CreateVmArgs) -> Result<()> {
         &format!("{live_boot}/vmlinuz"),
         &live_initrd,
     )?;
+    // Host-trusted SystemLevelReset shuts the guest off for an external reset.
+    // Model that reset as a restart of the installed guest, not the live ISO.
+    let installed_xml = if create_args.tmfifo_bridge.is_some() {
+        let restart = "<on_poweroff>restart</on_poweroff>";
+        if installed_xml.contains("<on_poweroff>destroy</on_poweroff>") {
+            installed_xml.replace("<on_poweroff>destroy</on_poweroff>", restart)
+        } else {
+            anyhow::ensure!(
+                !installed_xml.contains("<on_poweroff>"),
+                "unexpected power-off policy"
+            );
+            installed_xml.replace("</domain>", &format!("  {restart}\n</domain>"))
+        }
+    } else {
+        installed_xml
+    };
     let console_log = format!("/var/log/libvirt/qemu/{}.console.log", target.vm_name());
     hypervisor.run(&["rm", "-f", &console_log])?;
     hypervisor
