@@ -555,12 +555,56 @@ pub fn live_installer_ignition(
             &format!("{anchor}{}", fix.replace("@TMFIFO_MAC@", mac)),
             1,
         );
+        // The simulator's DMS install request returns only after the guest
+        // reboots. Waiting here for DPF to leave OS Installing is circular.
+        let phase_wait = concat!(
+            "log \"INFO: Waiting for DPU phase to reach 'DPU Config'...\"\n\n",
+            "until [ \"$(dpu_agent get-dpu-phase)\" = \"DPU Config\" ]; do\n",
+            "    sleep 5\ndone\n",
+        );
+        if script.contains(phase_wait) {
+            script = script.replacen(
+                phase_wait,
+                "log \"INFO: dpusim will return DMS installation status after reboot.\"\n",
+                1,
+            );
+        }
     }
-    let files = array_at(&mut live, &["storage", "files"])?;
-    for file in [
+    const UPDATER: &str = "/usr/local/bin/update_ignition.py";
+    let mut replacements = vec![
         IgnitionFile::new(SCRIPT, script.into_bytes()).mode(0o755),
         IgnitionFile::new(TARGET, serde_json::to_vec(target)?).mode(0o600),
-    ] {
+    ];
+    if live["storage"]["files"]
+        .as_array()
+        .is_some_and(|files| files.iter().any(|entry| entry["path"] == UPDATER))
+    {
+        let updater = String::from_utf8(file_contents(&live, UPDATER)?)?;
+        let anchor = "with open(IGNITION_FILE, 'w') as f:";
+        anyhow::ensure!(
+            updater.matches(anchor).count() == 1,
+            "unexpected Ignition updater"
+        );
+        // The installed simulator config already sets these values. The real
+        // installer appends them again, and Ignition rejects duplicate paths.
+        let dedup = r#"simulator_entries = {'/etc/hostname', ENV_FILE, BOOTSTRAP_KUBECONFIG}
+seen = set()
+unique = []
+for entry in ignition['storage']['files']:
+    path = entry['path']
+    if path in simulator_entries:
+        if path in seen:
+            continue
+        seen.add(path)
+    unique.append(entry)
+ignition['storage']['files'] = unique
+
+"#;
+        let updater = updater.replacen(anchor, &format!("{dedup}{anchor}"), 1);
+        replacements.push(IgnitionFile::new(UPDATER, updater.into_bytes()).mode(0o755));
+    }
+    let files = array_at(&mut live, &["storage", "files"])?;
+    for file in replacements {
         files.retain(|entry| entry["path"].as_str() != Some(file.path));
         files.push(file.to_json()?);
     }
@@ -856,10 +900,13 @@ mod tests {
             "#!/bin/bash\nBLOCK_DEVICE=/dev/nvme0n1\n",
             "        error \"Hardware\" \"No devices found\"\n        exit 1\n",
             "wait_for_host_agent() {\n    true\n}\n",
+            "log \"INFO: Waiting for DPU phase to reach 'DPU Config'...\"\n\n",
+            "until [ \"$(dpu_agent get-dpu-phase)\" = \"DPU Config\" ]; do\n    sleep 5\ndone\n",
         );
         let live = json!({"storage": {"files": [
             IgnitionFile::new(script, source.as_bytes()).to_json()?,
             IgnitionFile::new(ca, &b"test CA"[..]).to_json()?,
+            IgnitionFile::new("/usr/local/bin/update_ignition.py", "with open(IGNITION_FILE, 'w') as f:\n    json.dump(ignition, f)\n").to_json()?,
         ]}});
         let target = json!({"ignition": {"version": "3.4.0"}});
         let patched = live_installer_ignition(&live.to_string(), &target, None)?;
@@ -868,7 +915,14 @@ mod tests {
         let simulated_script = String::from_utf8(file_contents(&simulated, script)?)?;
         assert!(simulated_script.contains("00:1a:ca:ff:ff:01"));
         assert!(simulated_script.contains("ip link set \"$iface\" name tmfifo_net0"));
+        assert!(!simulated_script.contains("dpu_agent get-dpu-phase"));
         let patched_script = String::from_utf8(file_contents(&patched, script)?)?;
+        assert!(patched_script.contains("dpu_agent get-dpu-phase"));
+        let updater = String::from_utf8(file_contents(
+            &patched,
+            "/usr/local/bin/update_ignition.py",
+        )?)?;
+        assert!(updater.contains("ignition['storage']['files'] = unique"));
         assert!(patched_script.contains("BLOCK_DEVICE=/dev/vda"));
         assert!(!patched_script.contains("exit 1"));
         assert_eq!(file_contents(&patched, ca)?, b"test CA");
