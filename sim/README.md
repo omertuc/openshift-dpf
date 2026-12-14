@@ -14,6 +14,8 @@ To publish a new ARM64 simulator installer, run `bash sim/ovs-cni/build-cni-inst
 
 Build the SFC variant with `bash sim/sfc-controller/build.sh /path/to/doca-platform`. It replaces only `/sfc-controller` in the DPF system image. Set `DPF_SOURCE_REF` and `DPF_SYSTEM_IMAGE` together when updating it. The guest must have pull access to the published repository.
 
+With [DPF HCP Provisioner #385](https://github.com/rh-ecosystem-edge/dpf-hcp-provisioner-operator/pull/385), the live installer can deploy the BlueField OS image before the first disk boot. The simulator rewrites the installer to mount the virtio disk's `vda3` and `vda4` partitions and use the live virtio management network in Zero Trust. It still uses the provisioner's registry credentials and reachability check. No simulator-specific provisioner build is needed.
+
 On boot, `dpusim` exposes `phys_port_name` and `phys_switch_id` on the actual host PF veth (`rep0-0`) before kubelet starts. The unmodified DPF node problem detector reads them through the guest's `/sys` mount. No health check is disabled.
 
 In Zero Trust, simulator Ignition adds an HBN Supervisor drop-in through the chart's existing `/var/lib/hbn/etc/supervisor/conf.d` host mount. It waits for the initial FRR startup marker before launching stock NVUE. HBN 3.4.0 can otherwise restart routing while its first launcher is still waiting for Zebra, leaving the old `watchfrr` running and BGP down. This changes startup order only on simulated DPUs; it does not modify the HBN image or configure the routing service.
