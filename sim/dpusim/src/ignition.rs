@@ -517,6 +517,21 @@ pub fn live_installer_ignition(bfcfg: &str, target: &Value) -> Result<Value> {
         "    for param in $FLAVOR_KARGS; do",
         "    FLAVOR_KARGS=${FLAVOR_KARGS//earlycon=pl011,0x13010000/earlycon=pl011,0x09000000}\n    for param in $FLAVOR_KARGS; do",
     );
+    // The direct OS deployment path mounts the installed boot/root partitions.
+    // Virtio uses /dev/vda3 and /dev/vda4, not NVMe's p-prefixed numbers.
+    script = script
+        .replace("${BLOCK_DEVICE}p3", "${BLOCK_DEVICE}3")
+        .replace("${BLOCK_DEVICE}p4", "${BLOCK_DEVICE}4");
+    // Zero Trust reaches the registry over the first virtio NIC in the live OS,
+    // not the physical DPU's oob_net0. Keep the installer's registry/auth checks.
+    const PHYSICAL_ROUTE: &str = r#"        log "INFO: Zero-Trust mode: waiting for connectivity on oob_net0"
+        wait_for_default_route 120 oob_net0"#;
+    const SIM_ROUTE: &str = r#"        log "INFO: Simulated Zero-Trust DPU: waiting for a route on the live virtio network"
+        if ! wait_for_default_route 10; then
+            nmcli --wait 30 device connect enp1s0 || true
+            wait_for_default_route 80
+        fi"#;
+    script = script.replace(PHYSICAL_ROUTE, SIM_ROUTE);
     let files = array_at(&mut live, &["storage", "files"])?;
     for file in [
         IgnitionFile::new(SCRIPT, script.into_bytes()).mode(0o755),
@@ -829,6 +844,45 @@ mod tests {
             serde_json::from_slice::<Value>(&file_contents(&patched, "/var/target.ign")?)?,
             target
         );
+        Ok(())
+    }
+
+    #[test]
+    fn live_installer_can_deploy_the_target_image_on_simulated_hardware() -> Result<()> {
+        let path = "/usr/local/bin/install-rhcos-dpf.sh";
+        let source = r#"#!/bin/bash
+BLOCK_DEVICE=/dev/nvme0n1
+validate_hardware() {
+        error "Hardware" "No devices found"
+        exit 1
+}
+expand_target_partition() {
+    mount "${BLOCK_DEVICE}p4" "$SYSROOT"
+    mount "${BLOCK_DEVICE}p3" "$SYSROOT/boot"
+}
+setup_network_connectivity() {
+    if is_zero_trust; then
+        log "INFO: Zero-Trust mode: waiting for connectivity on oob_net0"
+        wait_for_default_route 120 oob_net0
+        return $?
+    fi
+    wait_for_default_route 120
+}
+check_image_reachable "$OSTREE_IMAGE_REF"
+"#;
+        let live = json!({"storage": {"files": [
+            IgnitionFile::new(path, source.as_bytes()).to_json()?,
+        ]}});
+        let patched = live_installer_ignition(&live.to_string(), &json!({}))?;
+        let script = String::from_utf8(file_contents(&patched, path)?)?;
+        assert!(script.contains("BLOCK_DEVICE=/dev/vda"));
+        assert!(script.contains("mount \"${BLOCK_DEVICE}4\" \"$SYSROOT\""));
+        assert!(script.contains("mount \"${BLOCK_DEVICE}3\" \"$SYSROOT/boot\""));
+        assert!(!script.contains("${BLOCK_DEVICE}p"));
+        assert!(!script.contains("oob_net0"));
+        assert!(script.contains("nmcli --wait 30 device connect enp1s0"));
+        assert!(script.contains("    wait_for_default_route 120\n"));
+        assert!(script.contains("check_image_reachable \"$OSTREE_IMAGE_REF\""));
         Ok(())
     }
 
