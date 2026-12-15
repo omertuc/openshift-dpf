@@ -56,7 +56,6 @@ pub const SETUP_UNIT: &str = "[Unit]
 Description=Simulated BlueField hardware for the dpu-agent (simulation)
 After=dpf-ovs-sim.service
 Before=dpu-agent.service
-ConditionPathExists=/etc/dpf/dpuflavor.yaml
 
 [Service]
 Type=oneshot
@@ -107,8 +106,16 @@ pub fn run(_args: &AgentHwArgs) -> Result<()> {
     fs::create_dir_all("/dev/mst").context("creating /dev/mst")?;
     // The kernel command line the flavor asks for, as if the agent had set it.
     let cmdline = fs::read_to_string("/proc/cmdline").context("reading /proc/cmdline")?;
-    let flavor = fs::read_to_string(FLAVOR).with_context(|| format!("reading {FLAVOR}"))?;
-    let wanted = kernel_parameters(&flavor);
+    let wanted = match fs::read_to_string(FLAVOR) {
+        Ok(flavor) => kernel_parameters(&flavor),
+        // Newer DPF reads the flavor from the API, not an installed YAML.
+        // The installer already supplied the requested parameters; expose the
+        // BlueField early console address to the agent instead of QEMU's UART.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            kernel_parameters_from_simulated_cmdline(&cmdline)
+        }
+        Err(err) => return Err(err).with_context(|| format!("reading {FLAVOR}")),
+    };
     fs::write(
         runtime.join("cmdline"),
         format!("{} {}\n", cmdline.trim(), wanted.join(" ")),
@@ -137,6 +144,17 @@ fn write_pci_metadata(runtime: &Path) -> Result<()> {
 
 /// The flavor's spec.grub.kernelParameters (a YAML list, read without a YAML parser: the items
 /// of the `kernelParameters:` key, indented deeper than it).
+fn kernel_parameters_from_simulated_cmdline(cmdline: &str) -> Vec<String> {
+    if cmdline
+        .split_whitespace()
+        .any(|arg| arg == "earlycon=pl011,0x09000000")
+    {
+        vec!["earlycon=pl011,0x13010000".to_owned()]
+    } else {
+        Vec::new()
+    }
+}
+
 fn kernel_parameters(flavor: &str) -> Vec<String> {
     let mut lines = flavor.lines();
     let Some(key_indent) = lines
@@ -251,6 +269,19 @@ mod tests {
                 "earlycon=pl011,0x13010000",
                 "hugepages=3072"
             ]
+        );
+    }
+
+    #[test]
+    fn derives_only_the_hardware_uart_alias_without_a_local_flavor() {
+        assert_eq!(
+            kernel_parameters_from_simulated_cmdline(
+                "console=ttyAMA0 earlycon=pl011,0x09000000 hugepages=250"
+            ),
+            ["earlycon=pl011,0x13010000"]
+        );
+        assert!(
+            kernel_parameters_from_simulated_cmdline("console=ttyAMA0 hugepages=250").is_empty()
         );
     }
 
