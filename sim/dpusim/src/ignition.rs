@@ -557,17 +557,20 @@ pub fn live_installer_ignition(
         );
         // The simulator's DMS install request returns only after the guest
         // reboots. Waiting here for DPF to leave OS Installing is circular.
-        let phase_wait = concat!(
-            "log \"INFO: Waiting for DPU phase to reach 'DPU Config'...\"\n\n",
-            "until [ \"$(dpu_agent get-dpu-phase)\" = \"DPU Config\" ]; do\n",
-            "    sleep 5\ndone\n",
-        );
-        if script.contains(phase_wait) {
-            script = script.replacen(
-                phase_wait,
-                "log \"INFO: dpusim will return DMS installation status after reboot.\"\n",
-                1,
+        const PHASE_GUARD: &str = "until [ \"$(dpu_agent get-dpu-phase)\" = \"DPU Config\" ]; do";
+        let mut lines: Vec<&str> = script.split_inclusive('\n').collect();
+        if let Some(i) = lines.windows(3).position(|block| {
+            block[0].trim() == PHASE_GUARD
+                && block[1].trim() == "sleep 5"
+                && block[2].trim() == "done"
+        }) {
+            // Leave the surrounding host-trust scope and subsequent reboot logic
+            // intact; releases differ in indentation and blank lines.
+            lines.splice(
+                i..i + 3,
+                ["    log \"INFO: dpusim will return DMS installation status after reboot.\"\n"],
             );
+            script = lines.concat();
         }
     }
     // The direct OS deployment path mounts the installed boot/root partitions.
@@ -945,6 +948,31 @@ mod tests {
             serde_json::from_slice::<Value>(&file_contents(&patched, "/var/target.ign")?)?,
             target
         );
+        Ok(())
+    }
+
+    #[test]
+    fn live_installer_skips_indented_host_trusted_phase_wait() -> Result<()> {
+        let path = "/usr/local/bin/install-rhcos-dpf.sh";
+        let script = concat!(
+            "#!/bin/bash\nBLOCK_DEVICE=/dev/nvme0n1\n",
+            "validate_hardware() {\n        error \"Hardware\" \"No devices found\"\n        exit 1\n}\n",
+            "wait_for_host_agent() {\n    true\n}\n",
+            "if ! is_zero_trust; then\n",
+            "    log \"INFO: Waiting for DPU phase to reach 'DPU Config'...\"\n",
+            "    until [ \"$(dpu_agent get-dpu-phase)\" = \"DPU Config\" ]; do\n",
+            "        sleep 5\n    done\n\n",
+            "    wait_for_host_reboot_if_required\nfi\nreboot\n",
+        );
+        let live = json!({"storage": {"files": [
+            IgnitionFile::new(path, script.as_bytes()).to_json()?,
+        ]}});
+        let target = json!({"ignition": {"version": "3.4.0"}});
+        let patched =
+            live_installer_ignition(&live.to_string(), &target, Some("00:1a:ca:ff:ff:01"))?;
+        let rendered = String::from_utf8(file_contents(&patched, path)?)?;
+        assert!(!rendered.contains("dpu_agent get-dpu-phase"));
+        assert!(rendered.contains("wait_for_host_reboot_if_required\nfi\nreboot"));
         Ok(())
     }
 
